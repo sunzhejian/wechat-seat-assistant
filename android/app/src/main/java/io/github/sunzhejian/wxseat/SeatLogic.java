@@ -5,6 +5,7 @@ import java.util.function.IntBinaryOperator;
 
 final class SeatLogic {
     static final Pattern NUMBER = Pattern.compile("[0-9]{1,5}");
+    private static final Pattern DECORATION = Pattern.compile("[\\p{Z}\\s\\p{P}\\p{S}\\p{Co}]");
     private static final Pattern PAUSE = Pattern.compile(
             "操作(?:过于|太)?频繁|访问(?:过于|太)?频繁|请求(?:过于|太)?频繁"
             + "|请稍后再试|安全验证|验证码|请重新登录|已有(?:有效)?预约|已有座位"
@@ -15,6 +16,10 @@ final class SeatLogic {
             + "|(?:已被他人|已被别人|被人)(?:预约|预订|预定|占用|抢占|选走)");
 
     enum Feedback { WAIT, SUCCESS, TAKEN, PAUSE }
+
+    static String controlLabel(String value) {
+        return DECORATION.matcher(value).replaceAll("");
+    }
 
     static Feedback feedback(String text, boolean success) {
         if (success) return Feedback.SUCCESS;

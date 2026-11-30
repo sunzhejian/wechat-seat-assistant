@@ -23,6 +23,7 @@ public final class MainActivity extends Activity {
     static final String INTERVAL = "refresh_ms";
     private static final int[] INTERVALS = {1000, 2000, 3000, 5000, 10000};
     private TextView status;
+    private TextView inspection;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -46,6 +47,21 @@ public final class MainActivity extends Activity {
         settings.setText("打开无障碍设置");
         settings.setOnClickListener(view -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         add(panel, settings, 12);
+
+        Button check = new Button(this);
+        check.setText("检测微信座位图");
+        check.setOnClickListener(view -> {
+            if (SeatService.connected()) {
+                SeatService.beginInspection();
+                inspection.setText("请切回微信，进入具体自习室的座位图，查看页面顶部状态。");
+            } else {
+                refreshStatus();
+                inspection.setText("服务尚未启动。启用无障碍后再检测。");
+            }
+        });
+        add(panel, check, 4);
+        inspection = text("", 14);
+        add(panel, inspection, 6);
 
         add(panel, text("刷新间隔", 17), 22);
         Spinner refresh = new Spinner(this);
@@ -72,19 +88,31 @@ public final class MainActivity extends Activity {
         confirm.setChecked(preferences.getBoolean(AUTO, false));
         confirm.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean(AUTO, checked).apply());
         add(panel, confirm, 14);
-        add(panel, text("打开微信里的当日自习室座位图，点页面顶部的「开始选座」。默认只预选。能在 30 分钟内到馆签到时，再开启自动确认。", 16), 22);
+        add(panel, text("打开微信里的当日自习室座位图，点页面顶部的「开始选座」。没看到按钮时，先用上面的「检测微信座位图」。默认只预选。", 16), 22);
+        add(panel, text("能在 30 分钟内到馆签到时，再开启自动确认。", 14), 10);
         add(panel, text("座位画面只在手机本机用于识别，切到其他应用会结束等待。", 14), 12);
     }
 
     @Override protected void onResume() {
         super.onResume();
+        refreshStatus();
+        String last = SeatService.inspectionSummary();
+        if (last != null) inspection.setText(last);
+    }
+
+    private void refreshStatus() {
         String service = new ComponentName(this, SeatService.class).flattenToString();
         String enabled = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
         boolean active = enabled != null && java.util.Arrays.stream(enabled.split(":")).anyMatch(value -> {
             ComponentName name = ComponentName.unflattenFromString(value);
             return name != null && name.flattenToString().equals(service);
         });
-        status.setText(active ? "无障碍已开启。请返回微信选座图。" : "在系统设置中开启本助手的无障碍服务。");
+        if (SeatService.connected()) {
+            status.setText("无障碍服务正在运行。");
+        } else {
+            status.setText(active ? "系统开关已开，服务暂未连接。可在系统设置中重新开关一次。"
+                    : "无障碍未开启。请到系统设置中启用「微信选座助手」。");
+        }
     }
 
     private TextView text(String value, int size) {

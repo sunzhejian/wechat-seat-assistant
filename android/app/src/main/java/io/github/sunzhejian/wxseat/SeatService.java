@@ -18,6 +18,7 @@ import android.view.Gravity;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -33,18 +34,31 @@ public final class SeatService extends AccessibilityService {
     private static final long SELECTION_TIMEOUT = 650;
     private static final long RESULT_TIMEOUT = 8000;
     private static final long SCREENSHOT_INTERVAL = 370;
+    private static final long INSPECTION_LENGTH = 180_000;
+    private static boolean connected;
+    private static long inspectionUntil;
+    private static String lastInspection;
 
     private enum Phase { IDLE, SCAN, PRESELECT, RESULT }
 
-    private record Element(String name, Rect bounds) {}
+    private record Element(String name, String key, Rect bounds) {}
+
+    static boolean connected() { return connected; }
+
+    static void beginInspection() {
+        inspectionUntil = SystemClock.uptimeMillis() + INSPECTION_LENGTH;
+        lastInspection = "正在等待微信切到前台。";
+    }
+
+    static String inspectionSummary() { return lastInspection; }
 
     private static final class Page {
         final int windowId;
         final List<Element> elements = new ArrayList<>();
         final Set<String> labels = new HashSet<>();
         final StringBuilder text = new StringBuilder();
-        boolean web;
         int visited;
+        boolean browserView;
 
         Page(int windowId) {
             this.windowId = windowId;
@@ -53,7 +67,7 @@ public final class SeatService extends AccessibilityService {
         Element control(String name) {
             Element match = null;
             for (Element element : elements) {
-                if (!element.name.equals(name)) continue;
+                if (!element.key.equals(name)) continue;
                 if (match == null || match.bounds.contains(element.bounds)) {
                     match = element;
                 } else if (!element.bounds.contains(match.bounds)) {
@@ -64,26 +78,45 @@ public final class SeatService extends AccessibilityService {
         }
 
         boolean map() {
-            return web && control("刷新") != null && control("确认选座") != null
-                    && legend() != null;
+            return mapProblem() == null;
         }
 
         Element legend() {
             Element marker = control("可选");
-            if (marker != null && labels.contains("有人") && labels.contains("已选")) return marker;
+            if (marker != null && (control("有人") != null || control("已选") != null)) return marker;
             // Android WebView 有时把整行图例合成一个可访问文本节点。
             for (Element element : elements) {
-                if (element.name.contains("可选") && element.name.contains("有人") && element.name.contains("已选")) {
+                if (element.key.contains("可选") && (element.key.contains("有人") || element.key.contains("已选"))) {
                     return element;
                 }
             }
-            return null;
+            // 有些内核只公开提示和座号，图例图标本身不可访问。
+            return control("请选择座位");
+        }
+
+        String mapProblem() {
+            Element refresh = control("刷新");
+            Element confirm = control("确认选座");
+            if (refresh == null || confirm == null) {
+                if (refresh == null && confirm == null) return "未读到刷新和确认按钮";
+                return refresh == null ? "未读到刷新按钮" : "未读到确认按钮";
+            }
+            if (!browserView && labels.stream().noneMatch(label -> label.contains("自习室")
+                    || label.contains("阅览室") || label.equals("请选择座位"))) return "未识别到自习室座位图";
+            Element legend = legend();
+            if (legend == null) return "未读到可选图例或选座提示";
+            if (refresh.bounds.centerY() >= legend.bounds.bottom
+                    || confirm.bounds.top <= legend.bounds.bottom) return "座位图控件顺序未识别";
+            return elements.stream().anyMatch(element -> seatWithin(element, legend.bounds.bottom, confirm.bounds.top))
+                    ? null : "未读到可见座号";
         }
 
         boolean selected(String seat) {
             Element marker = control(seat + "号");
             Element legend = legend();
-            return marker != null && legend != null && marker.bounds.bottom <= legend.bounds.bottom;
+            Element confirm = control("确认选座");
+            return marker != null && confirm != null && marker.bounds.bottom <= confirm.bounds.top
+                    && (legend == null || marker.bounds.bottom <= legend.bounds.bottom);
         }
 
         boolean success(String seat) {
@@ -93,6 +126,11 @@ public final class SeatService extends AccessibilityService {
         }
     }
 
+    private static boolean seatWithin(Element element, int top, int bottom) {
+        return SeatLogic.NUMBER.matcher(element.name).matches()
+                && element.bounds.top >= top && element.bounds.bottom <= bottom;
+    }
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable tick = this::tick;
     private final Map<String, Long> rejected = new HashMap<>();
@@ -100,11 +138,13 @@ public final class SeatService extends AccessibilityService {
     private WindowManager windows;
     private Phase phase = Phase.IDLE;
     private boolean scheduled, screenshotPending, autoConfirm;
+    private String overlayProblem;
     private long generation, lastScreenshot, lastRefresh, scanAfter, deadline, occupiedUntil;
     private int selectedWindow, interval;
     private String selectedSeat = "";
 
     @Override protected void onServiceConnected() {
+        connected = true;
         windows = getSystemService(WindowManager.class);
         schedule(0);
     }
@@ -118,6 +158,8 @@ public final class SeatService extends AccessibilityService {
     }
 
     @Override public void onDestroy() {
+        connected = false;
+        inspectionUntil = 0;
         generation++;
         phase = Phase.IDLE;
         handler.removeCallbacks(tick);
@@ -134,20 +176,29 @@ public final class SeatService extends AccessibilityService {
     private void tick() {
         scheduled = false;
         Page page = readPage();
-        boolean map = page != null && page.map();
-        showOverlay(map);
+        overlayProblem = page == null ? null : page.mapProblem();
+        boolean map = page != null && overlayProblem == null;
+        boolean inspecting = SystemClock.uptimeMillis() < inspectionUntil;
+        if (inspecting && page != null) {
+            lastInspection = map ? "已读到微信座位图，可以在页面上开始选座。" : "微信已连接，" + overlayProblem + "。";
+        }
+        boolean selecting = phase == Phase.PRESELECT && page != null
+                && page.windowId == selectedWindow && page.control("确认选座") != null;
+        showOverlay(map || selecting || (inspecting && page != null));
         if (phase != Phase.IDLE) {
             long now = SystemClock.uptimeMillis();
             if (page == null) {
                 finish(phase == Phase.RESULT ? "已点击确认，请回微信核对预约。" : "已离开微信，等待已停止。");
             } else if (phase == Phase.RESULT) {
                 checkResult(page, now);
-            } else if (!map || page.windowId != selectedWindow) {
+            } else if (page.windowId != selectedWindow || (!map && phase == Phase.SCAN)
+                    || page.control("确认选座") == null) {
                 finish("座位图已切换，等待已停止。");
             } else {
                 processMap(page, now);
             }
         }
+        updateOverlay();
         schedule(phase == Phase.IDLE ? 650 : 95);
     }
 
@@ -272,8 +323,7 @@ public final class SeatService extends AccessibilityService {
         int bottom = page.control("确认选座").bounds.top;
         for (Element element : page.elements) {
             Rect box = element.bounds;
-            if (!SeatLogic.NUMBER.matcher(element.name).matches() || rejected.containsKey(element.name)
-                    || box.top < top || box.bottom > bottom || box.left < 0
+            if (!seatWithin(element, top, bottom) || rejected.containsKey(element.name) || box.left < 0
                     || box.right > pixels.getWidth() || box.bottom > pixels.getHeight()
                     || obscured(box)) continue;
             if (SeatLogic.isVacant(pixels::getPixel, box.left, box.top, box.right, box.bottom)
@@ -288,10 +338,10 @@ public final class SeatService extends AccessibilityService {
 
     private boolean tap(Page page, Rect target) {
         if (target.isEmpty() || obscured(target)) return false;
-        AccessibilityNodeInfo current = getRootInActiveWindow();
+        AccessibilityNodeInfo current = wechatRoot();
         if (current == null) return false;
         try {
-            if (current.getWindowId() != page.windowId || !WECHAT.equals(String.valueOf(current.getPackageName()))) {
+            if (current.getWindowId() != page.windowId) {
                 return false;
             }
             Rect rootBounds = new Rect();
@@ -315,41 +365,67 @@ public final class SeatService extends AccessibilityService {
     }
 
     private Page readPage() {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
+        AccessibilityNodeInfo root = wechatRoot();
         if (root == null) return null;
         try {
-            if (!WECHAT.equals(String.valueOf(root.getPackageName()))) return null;
             Page page = new Page(root.getWindowId());
-            inspect(root, page, false, 0);
+            inspect(root, page, 0);
             return page;
         } finally {
             root.recycle();
         }
     }
 
-    private void inspect(AccessibilityNodeInfo node, Page page, boolean inWeb, int depth) {
+    private AccessibilityNodeInfo wechatRoot() {
+        AccessibilityNodeInfo active = getRootInActiveWindow();
+        if (active != null) {
+            String owner = String.valueOf(active.getPackageName());
+            if (WECHAT.equals(owner)) return active;
+            active.recycle();
+            // 无障碍悬浮层可能短暂成为活动节点。其他应用在前台时不向后台微信派发手势。
+            if (!getPackageName().equals(owner)) return null;
+        }
+        List<AccessibilityWindowInfo> candidates = getWindows();
+        AccessibilityNodeInfo matched = null;
+        for (AccessibilityWindowInfo window : candidates) {
+            try {
+                if (matched != null || window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION
+                        || !window.isFocused()) continue;
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null) continue;
+                if (WECHAT.equals(String.valueOf(root.getPackageName()))) {
+                    matched = root;
+                } else {
+                    root.recycle();
+                }
+            } finally {
+                window.recycle();
+            }
+        }
+        return matched;
+    }
+
+    private void inspect(AccessibilityNodeInfo node, Page page, int depth) {
         if (++page.visited > 3200 || depth > 65 || !node.isVisibleToUser()) return;
-        CharSequence className = node.getClassName();
-        boolean inside = inWeb || (className != null && className.toString().endsWith("WebView"));
-        page.web |= inside;
+        String type = String.valueOf(node.getClassName()).toLowerCase(java.util.Locale.ROOT);
+        page.browserView |= type.contains("webview") || type.contains("xweb")
+                || type.contains("xwalk") || type.contains("chromium");
         CharSequence value = node.getText();
         if (value == null || value.length() == 0) value = node.getContentDescription();
         String label = value == null ? "" : value.toString().replace('\u00a0', ' ').trim();
         if (!label.isEmpty()) {
             label = label.replaceAll("([0-9])\\s+号$", "$1号");
             page.text.append(label).append('\n');
-            if (inside) {
-                Rect bounds = new Rect();
-                node.getBoundsInScreen(bounds);
-                if (!bounds.isEmpty()) page.elements.add(new Element(label, bounds));
-            }
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            if (!bounds.isEmpty()) page.elements.add(new Element(label, SeatLogic.controlLabel(label), bounds));
             page.labels.add(label);
         }
         for (int i = 0; i < node.getChildCount() && page.visited <= 3200; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
             try {
-                inspect(child, page, inside, depth + 1);
+                inspect(child, page, depth + 1);
             } finally {
                 child.recycle();
             }
@@ -363,7 +439,9 @@ public final class SeatService extends AccessibilityService {
         }
         Page page = readPage();
         if (page == null || !page.map()) {
-            finish("请打开微信内的当日自习室座位图。");
+            String problem = page == null ? "请将微信置于前台" : page.mapProblem();
+            lastInspection = problem + "。请进入具体自习室的当日座位图。";
+            finish(lastInspection);
             return;
         }
         SharedPreferences preferences = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
@@ -413,16 +491,22 @@ public final class SeatService extends AccessibilityService {
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         params.y = dp(8);
-        windows.addView(overlay, params);
+        try {
+            windows.addView(overlay, params);
+        } catch (WindowManager.BadTokenException | SecurityException error) {
+            lastInspection = "当前系统没有显示助手悬浮按钮。可重新开关本助手的无障碍服务。";
+            overlay = null;
+        }
     }
 
     private void updateOverlay() {
         if (overlay != null) {
-            overlay.setText(switch (phase) {
-                case IDLE -> "开始选座";
+            String caption = switch (phase) {
+                case IDLE -> overlayProblem == null ? "开始选座" : overlayProblem;
                 case RESULT -> "核对结果 · 停止";
                 default -> "等待中 · 停止";
-            });
+            };
+            if (!caption.contentEquals(overlay.getText())) overlay.setText(caption);
         }
     }
 
