@@ -1,0 +1,44 @@
+# 微信选座助手
+
+面向「我去图书馆」微信座位图的当日选座助手。使用你在微信中已经登录的账号，点击座位图的「刷新」和「确认选座」。启动后只识别当前屏幕范围内的白色可选座位。
+
+[下载 Windows 和 Android 版](https://github.com/sunzhejian/wechat-seat-assistant/releases)
+
+## Windows
+
+解压后打开 `WechatSeatAssistant.exe`。在电脑微信里打开目标自习室座位图，把希望查看的位置放在屏幕内。助手默认只预选，可以勾选自动确认。切回微信，按 **F8** 开始，**F10** 停止。在「手动」模式下，等待期间再按 **F8** 可以刷新一次。也可以配置 1–10 秒的定时刷新。
+
+## Android
+
+支持 Android 11 或更新版本。安装 APK 后，在应用中打开系统无障碍设置，手动启用「微信选座助手」。返回微信的当日座位图，看到悬浮按钮后点「开始选座」。默认只预选，自动确认可在应用设置里开启。「停止」或切离微信会结束等待。
+
+手机版依赖微信向无障碍服务公开座位和按钮，以及系统允许读取座位画面。如果座位图上没有悬浮按钮，当前微信版本或设备可能没有公开完整座位图。小屏可以先用手势调整座位图可见范围。
+
+## 预约和签到
+
+- 微信显示「预约成功」或进入对应座位的签到页时，助手结束本轮。页面明确提示座位被占时，可继续等候其他空位。
+- 如果出现验证码、冷却期、限频或结果不明确，助手停止自动提交，由读者在微信核对。
+- 东农图书馆要求预选成功后按规定时间到馆签到。有实际到馆计划时再开启自动确认。若无法到馆，应从微信首页及时取消，并在使用记录核对该次预约的最终状态。东农页面规则显示退座 5 分钟后可再次选座。 [东农图书馆签到说明](https://www.neau.edu.cn/info/1057/27933.htm)
+
+两个客户端在本机读取当前座位画面和控件。Android 无障碍服务限定微信包名，应用没有联网权限。项目独立维护，与微信、学校及预约平台无隶属关系。
+
+## 从源码构建
+
+Windows 使用 Python 3.13 x64。在仓库根目录运行：
+
+```powershell
+python -m pip install -r requirements-windows.txt
+python "微信选座助手/选座助手.pyw"
+python -m pip install PyInstaller==6.16.0
+python -m PyInstaller --onefile --windowed --name WechatSeatAssistant --hidden-import tkinter --hidden-import tkinter.ttk --hidden-import _tkinter --collect-submodules uiautomation --hidden-import comtypes.gen.UIAutomationClient "微信选座助手/选座助手.pyw"
+```
+
+打包前可运行 `python -m tkinter` 确认 Tk 可用。如果 Python 的 Tcl/Tk 位于自定义路径，设置 `TCL_LIBRARY` 和 `TK_LIBRARY` 指向相应的库目录后再打包。
+
+Android 使用 JDK 17、Android SDK 35 和 Gradle 8.9。在 Windows 上将仓库放在路径不含非 ASCII 字符的位置，设置 `ANDROID_HOME` 后运行：
+
+```text
+gradle -p android :app:assembleDebug :app:lintRelease
+```
+
+Debug APK 位于 `android/app/build/outputs/apk/debug/`。正式 APK 从 Release 下载，使用项目维护者的 Android 签名。

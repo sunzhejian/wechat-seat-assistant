@@ -1,0 +1,5 @@
+numpy==2.5.3
+Pillow==11.3.0
+uiautomation==2.0.29
+pywin32==312
+comtypes==1.4.16

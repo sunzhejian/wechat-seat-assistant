@@ -1,0 +1,13 @@
+/igolib_ldu-*.exe
+/igolib_ldu-*.apk
+/dist/
+/build/
+/android/.gradle/
+/android/.idea/
+/android/local.properties
+/android/**/build/
+*.jks
+*.keystore
+*.p12
+*.log
+__pycache__/
