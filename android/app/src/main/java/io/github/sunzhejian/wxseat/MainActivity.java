@@ -88,6 +88,38 @@ public final class MainActivity extends Activity {
         confirm.setChecked(preferences.getBoolean(AUTO, false));
         confirm.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean(AUTO, checked).apply());
         add(panel, confirm, 14);
+
+        Switch quiet = new Switch(this);
+        quiet.setText("至少 3 个可见空位时优先安静位置");
+        quiet.setTextSize(16);
+        quiet.setChecked(preferences.getBoolean(SeatPreference.ENABLED, true));
+        quiet.setOnCheckedChangeListener((button, checked) ->
+                preferences.edit().putBoolean(SeatPreference.ENABLED, checked).apply());
+        add(panel, quiet, 14);
+
+        add(panel, text("门的位置按座位图方向设置", 17), 14);
+        for (SeatPreference.Side side : SeatPreference.Side.values()) {
+            LinearLayout line = new LinearLayout(this);
+            line.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            TextView label = text(side.title, 15);
+            line.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            Spinner field = new Spinner(this);
+            ArrayAdapter<String> options = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, side.slots);
+            options.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            field.setAdapter(options);
+            field.setContentDescription(side.title);
+            int slot = preferences.getInt(side.key(), 0);
+            field.setSelection(slot >= 0 && slot < side.slots.length ? slot : 0);
+            field.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(android.widget.AdapterView<?> parent, android.view.View view,
+                                                      int position, long id) {
+                    preferences.edit().putInt(side.key(), position).apply();
+                }
+                @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+            });
+            line.addView(field, new LinearLayout.LayoutParams(0, dp(44), 1.35f));
+            add(panel, line, 2);
+        }
         add(panel, text("打开微信里的当日自习室座位图，点页面顶部的「开始选座」。没看到按钮时，先用上面的「检测微信座位图」。默认只预选。", 16), 22);
         add(panel, text("能在 30 分钟内到馆签到时，再开启自动确认。", 14), 10);
         add(panel, text("座位画面只在手机本机用于识别，切到其他应用会结束等待。", 14), 12);

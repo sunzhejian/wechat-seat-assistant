@@ -1,5 +1,6 @@
 """Windows 微信前台选座。F8 开始或再刷新一次，F10 停止。"""
 import ctypes
+import json
 import os
 import queue
 import re
@@ -7,7 +8,9 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from seat_preference import DOOR_LABELS, Position, rank_seats
 
 ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 
@@ -36,6 +39,7 @@ SEAT_TAKEN_NOTICE = re.compile(
 )
 SUCCESS_NOTICE = re.compile(r"(?:^|[\r\n\ufffc])\s*预约成功\s*(?:$|[\r\n\ufffc])")
 SELECTION_TIMEOUT = .65
+PREFERENCE_FILE = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "WechatSeatAssistant" / "seats.json"
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,8 @@ def looks_blue(rgb):
 class SeatPage:
     def __init__(self, hwnd):
         self.hwnd = hwnd
+        self.prioritize = True
+        self.doors = {}
         self.ui = _AutomationClient.instance().IUIAutomation
         self.doc = self.document()
         self.identity = self.route()
@@ -171,6 +177,8 @@ class SeatPage:
                     self.numbers.append((name, b))
         if not self.numbers:
             raise ValueError("当前区域没有完整可见的座号，请在地图上滚动或缩小后再试。")
+        self.positions = [Position(name, *b.center, b.right - b.left, b.bottom - b.top)
+                          for name, b in self.numbers]
 
     def words(self):
         return self.doc.GetTextPattern().DocumentRange.GetText(-1) or ""
@@ -186,11 +194,16 @@ class SeatPage:
 
     def candidate(self, skipped):
         frame = screen_box(self.region)
+        available = {}
         for name, b in self.numbers:
+            if name in skipped:
+                continue
             rgb = frame[b.top-self.region.top:b.bottom-self.region.top,
                         b.left-self.region.left:b.right-self.region.left]
-            if name in skipped or not looks_available(rgb):
-                continue
+            if looks_available(rgb):
+                available.setdefault(name, b)
+        for name in rank_seats(self.positions, list(available), self.doors, self.prioritize):
+            b = available[name]
             # 地图被滚动或布局变化后，旧位置不能直接用来点击。
             elem = self.label(name, required=False)
             if elem and Box.from_rect(elem.BoundingRectangle) == b and looks_available(screen_box(b)):
@@ -349,6 +362,21 @@ class Panel:
         self.submit = tk.BooleanVar(value=False)
         ttk.Checkbutton(frame, text="发现可选座后自动确认。若座位已被占，继续等空位。",
                         variable=self.submit).pack(anchor="w", pady=8)
+        preferences = self.load_preferences()
+        self.prioritize = tk.BooleanVar(value=preferences.get("prioritize", True))
+        ttk.Checkbutton(frame, text="至少 3 个可见空位时，优先安静位置",
+                        variable=self.prioritize).pack(anchor="w")
+        doors = ttk.LabelFrame(frame, text="门的位置（按座位图方向）", padding=8)
+        doors.pack(fill="x", pady=(8, 8))
+        self.door_fields = {}
+        for index, (side, (label, choices)) in enumerate(DOOR_LABELS.items()):
+            row, column = divmod(index, 2)
+            ttk.Label(doors, text=label).grid(row=row, column=2 * column, sticky="w", padx=(0, 4), pady=2)
+            field = ttk.Combobox(doors, width=15, state="readonly", values=choices)
+            slot = preferences.get(side, 0)
+            field.current(slot if isinstance(slot, int) and 0 <= slot < len(choices) else 0)
+            field.grid(row=row, column=2 * column + 1, sticky="w", padx=(0, 12), pady=2)
+            self.door_fields[side] = field
         ttk.Label(frame,text="手动模式下，等待时再按 F8 刷新。F10 停止。").pack(anchor="w")
         self.status = tk.StringVar(value="就绪。默认只预选。")
         ttk.Label(frame,textvariable=self.status,wraplength=450).pack(anchor="w",pady=(10,2))
@@ -360,6 +388,21 @@ class Panel:
         root.protocol("WM_DELETE_WINDOW",self.close)
         self.poll()
 
+    @staticmethod
+    def load_preferences():
+        try:
+            data = json.loads(PREFERENCE_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_preferences(self, doors):
+        try:
+            PREFERENCE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            PREFERENCE_FILE.write_text(json.dumps({"prioritize": self.prioritize.get(), **doors}), encoding="utf-8")
+        except OSError:
+            pass
+
     def launch(self):
         if self.worker and self.worker.is_alive():
             self.refresh_now.set()
@@ -368,10 +411,15 @@ class Panel:
         self.refresh_now.clear()
         secs = 0 if self.interval.get()=="手动" else int(self.interval.get().split()[0])
         submit = self.submit.get()
+        prioritize = self.prioritize.get()
+        doors = {side: field.current() for side, field in self.door_fields.items()}
+        self.save_preferences(doors)
         def run():
             try:
                 with auto.UIAutomationInitializerInThread():
                     page = SeatPage.foreground()
+                    page.prioritize = prioritize
+                    page.doors = doors
                     self.messages.put(f"正在检测 {len(page.numbers)} 个可见座号，F10 可停止。")
                     watch(page,self.stop,self.refresh_now,secs,submit,self.messages.put)
             except Exception as err:
@@ -396,6 +444,7 @@ class Panel:
 
     def close(self):
         self.stop.set()
+        self.save_preferences({side: field.current() for side, field in self.door_fields.items()})
         self.root.destroy()
 
 

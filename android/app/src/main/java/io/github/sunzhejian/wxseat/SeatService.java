@@ -23,8 +23,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -138,6 +140,8 @@ public final class SeatService extends AccessibilityService {
     private WindowManager windows;
     private Phase phase = Phase.IDLE;
     private boolean scheduled, screenshotPending, autoConfirm;
+    private boolean quietSeats;
+    private final Map<SeatPreference.Side, Integer> doors = new EnumMap<>(SeatPreference.Side.class);
     private String overlayProblem;
     private long generation, lastScreenshot, lastRefresh, scanAfter, deadline, occupiedUntil;
     private int selectedWindow, interval;
@@ -321,14 +325,25 @@ public final class SeatService extends AccessibilityService {
     private void choose(Page page, Bitmap pixels) {
         int top = page.legend().bounds.bottom;
         int bottom = page.control("确认选座").bounds.top;
+        Map<String, SeatPreference.Position> positions = new LinkedHashMap<>();
+        Map<String, Rect> available = new LinkedHashMap<>();
         for (Element element : page.elements) {
             Rect box = element.bounds;
-            if (!seatWithin(element, top, bottom) || rejected.containsKey(element.name) || box.left < 0
+            if (!seatWithin(element, top, bottom) || box.left < 0
                     || box.right > pixels.getWidth() || box.bottom > pixels.getHeight()
                     || obscured(box)) continue;
-            if (SeatLogic.isVacant(pixels::getPixel, box.left, box.top, box.right, box.bottom)
-                    && tap(page, box)) {
-                selectedSeat = element.name;
+            positions.putIfAbsent(element.name, new SeatPreference.Position(
+                    element.name, box.exactCenterX(), box.exactCenterY(), box.width(), box.height()));
+            if (!rejected.containsKey(element.name)
+                    && SeatLogic.isVacant(pixels::getPixel, box.left, box.top, box.right, box.bottom)) {
+                available.putIfAbsent(element.name, box);
+            }
+        }
+        List<String> ranked = SeatPreference.rank(new ArrayList<>(positions.values()),
+                new ArrayList<>(available.keySet()), doors, quietSeats);
+        for (String seat : ranked) {
+            if (tap(page, available.get(seat))) {
+                selectedSeat = seat;
                 deadline = SystemClock.uptimeMillis() + SELECTION_TIMEOUT;
                 phase = Phase.PRESELECT;
                 return;
@@ -447,6 +462,10 @@ public final class SeatService extends AccessibilityService {
         SharedPreferences preferences = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         interval = Math.max(1000, preferences.getInt(MainActivity.INTERVAL, 1000));
         autoConfirm = preferences.getBoolean(MainActivity.AUTO, false);
+        quietSeats = preferences.getBoolean(SeatPreference.ENABLED, true);
+        for (SeatPreference.Side side : SeatPreference.Side.values()) {
+            doors.put(side, preferences.getInt(side.key(), 0));
+        }
         selectedWindow = page.windowId;
         selectedSeat = "";
         lastRefresh = lastScreenshot = scanAfter = occupiedUntil = 0;
