@@ -40,6 +40,7 @@ public final class SeatService extends AccessibilityService {
     private static boolean connected;
     private static long inspectionUntil;
     private static String lastInspection;
+    private static String lastVision;
 
     private enum Phase { IDLE, SCAN, PRESELECT, RESULT }
 
@@ -53,6 +54,7 @@ public final class SeatService extends AccessibilityService {
     }
 
     static String inspectionSummary() { return lastInspection; }
+    static String visionSummary() { return lastVision; }
 
     private static final class Page {
         final int windowId;
@@ -142,6 +144,8 @@ public final class SeatService extends AccessibilityService {
     private boolean scheduled, screenshotPending, autoConfirm;
     private boolean quietSeats;
     private final Map<SeatPreference.Side, Integer> doors = new EnumMap<>(SeatPreference.Side.class);
+    private List<SeatPreference.Position> visionLayout = List.of();
+    private MapVision.Features vision;
     private String overlayProblem;
     private long generation, lastScreenshot, lastRefresh, scanAfter, deadline, occupiedUntil;
     private int selectedWindow, interval;
@@ -339,8 +343,22 @@ public final class SeatService extends AccessibilityService {
                 available.putIfAbsent(element.name, box);
             }
         }
-        List<String> ranked = SeatPreference.rank(new ArrayList<>(positions.values()),
-                new ArrayList<>(available.keySet()), doors, quietSeats);
+        List<SeatPreference.Position> layout = new ArrayList<>(positions.values());
+        if (quietSeats && available.size() >= 3 && !layout.equals(visionLayout)) {
+            visionLayout = layout;
+            int imageTop = Math.max(0, top);
+            int imageHeight = Math.min(pixels.getHeight(), bottom) - imageTop;
+            vision = null;
+            if (imageHeight > 0) {
+                int[] colors = new int[pixels.getWidth() * imageHeight];
+                pixels.getPixels(colors, 0, pixels.getWidth(), 0, imageTop, pixels.getWidth(), imageHeight);
+                vision = MapVision.analyze(colors, pixels.getWidth(), imageHeight, 0, imageTop, layout);
+            }
+            lastVision = vision == null ? "当前画面未识别到入口或过道。"
+                    : "地图识别到 " + vision.entrances().size() + " 处入口，" + vision.aisles().size() + " 个过道段。";
+        }
+        List<String> ranked = SeatPreference.rank(layout,
+                new ArrayList<>(available.keySet()), doors, quietSeats, vision);
         for (String seat : ranked) {
             if (tap(page, available.get(seat))) {
                 selectedSeat = seat;
@@ -469,6 +487,9 @@ public final class SeatService extends AccessibilityService {
         selectedWindow = page.windowId;
         selectedSeat = "";
         lastRefresh = lastScreenshot = scanAfter = occupiedUntil = 0;
+        visionLayout = List.of();
+        vision = null;
+        lastVision = null;
         rejected.clear();
         generation++;
         phase = Phase.SCAN;

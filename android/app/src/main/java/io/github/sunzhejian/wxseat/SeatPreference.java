@@ -2,11 +2,12 @@ package io.github.sunzhejian.wxseat;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.ToDoubleFunction;
 
 final class SeatPreference {
@@ -46,6 +47,11 @@ final class SeatPreference {
 
     static List<String> rank(List<Position> layout, List<String> vacant,
                              Map<Side, Integer> doors, boolean preferred) {
+        return rank(layout, vacant, doors, preferred, null);
+    }
+
+    static List<String> rank(List<Position> layout, List<String> vacant,
+                             Map<Side, Integer> doors, boolean preferred, MapVision.Features features) {
         if (!preferred || vacant.size() < 3 || layout.isEmpty()) return vacant;
         Map<String, Position> bySeat = new HashMap<>();
         double minX = Double.POSITIVE_INFINITY, minY = minX;
@@ -58,27 +64,56 @@ final class SeatPreference {
             maxY = Math.max(maxY, p.y);
         }
         if (!bySeat.keySet().containsAll(vacant)) return vacant;
-        Map<String, Double> rowDepth = aisleDepth(layout, true);
-        Map<String, Double> colDepth = aisleDepth(layout, false);
+        Map<String, Double> rowDepth = features == null ? aisleDepth(layout, true) : Map.of();
+        Map<String, Double> colDepth = features == null ? aisleDepth(layout, false) : Map.of();
+        Set<Side> autoSides = EnumSet.noneOf(Side.class);
+        double spanX = Math.max(1, maxX - minX), spanY = Math.max(1, maxY - minY);
+        if (features != null) {
+            for (MapVision.Lane lane : features.entrances()) {
+                autoSides.add(lane.vertical()
+                        ? lane.fixed() > (minX + maxX) / 2 ? Side.EAST : Side.WEST
+                        : lane.fixed() > (minY + maxY) / 2 ? Side.SOUTH : Side.NORTH);
+            }
+        }
         Map<String, Double> scores = new HashMap<>();
         for (String seat : vacant) {
             Position p = bySeat.get(seat);
             double x = maxX > minX ? (p.x - minX) / (maxX - minX) : .5;
             double y = maxY > minY ? (p.y - minY) / (maxY - minY) : .5;
             double aisle = 1.3 * rowDepth.getOrDefault(seat, 0.) + .65 * colDepth.getOrDefault(seat, 0.);
-            scores.put(seat, aisle + doorScore(x, y, doors));
+            if (features != null && !features.aisles().isEmpty()) {
+                double nearest = Double.POSITIVE_INFINITY;
+                for (MapVision.Lane lane : features.aisles()) {
+                    nearest = Math.min(nearest, Math.hypot(lane.cross(p.x, p.y), lane.along(p.x, p.y)));
+                }
+                aisle = 1.95 * Math.min(1, nearest / (2 * features.pitch()));
+            }
+            scores.put(seat, aisle + doorScore(p, x, y, spanX, spanY, doors, features, autoSides));
         }
         List<String> ranked = new ArrayList<>(vacant);
         ranked.sort(Comparator.comparingDouble((String seat) -> scores.get(seat)).reversed());
         return ranked;
     }
 
-    private static double doorScore(double x, double y, Map<Side, Integer> doors) {
+    private static double doorScore(Position p, double x, double y, double spanX, double spanY,
+                                    Map<Side, Integer> doors, MapVision.Features features, Set<Side> autoSides) {
         double closest = 1, distanceSum = 0, straightPassage = 0;
         int count = 0;
+        if (features != null) {
+            for (MapVision.Lane lane : features.entrances()) {
+                double cross = lane.cross(p.x, p.y), along = lane.along(p.x, p.y);
+                double width = lane.vertical() ? spanX : spanY;
+                double length = lane.vertical() ? spanY : spanX;
+                double distance = Math.min(1, Math.hypot(cross / width, along / length));
+                closest = Math.min(closest, distance);
+                distanceSum += distance;
+                count++;
+                straightPassage = Math.max(straightPassage, 1 - along / (2.5 * features.pitch()));
+            }
+        }
         for (Map.Entry<Side, Integer> entry : doors.entrySet()) {
             int slot = entry.getValue();
-            if (slot < 1 || slot > 4) continue;
+            if (slot < 1 || slot > 4 || autoSides.contains(entry.getKey())) continue;
             Side side = entry.getKey();
             double distance = side.distance(x, y);
             closest = Math.min(closest, distance);

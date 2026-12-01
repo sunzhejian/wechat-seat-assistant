@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from map_vision import analyze_map
 from seat_preference import DOOR_LABELS, Position, rank_seats
 
 ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -85,6 +86,7 @@ class SeatPage:
         self.hwnd = hwnd
         self.prioritize = True
         self.doors = {}
+        self.map_report = lambda _: None
         self.ui = _AutomationClient.instance().IUIAutomation
         self.doc = self.document()
         self.identity = self.route()
@@ -179,6 +181,8 @@ class SeatPage:
             raise ValueError("当前区域没有完整可见的座号，请在地图上滚动或缩小后再试。")
         self.positions = [Position(name, *b.center, b.right - b.left, b.bottom - b.top)
                           for name, b in self.numbers]
+        self.map_features = None
+        self.map_analyzed = False
 
     def words(self):
         return self.doc.GetTextPattern().DocumentRange.GetText(-1) or ""
@@ -202,7 +206,15 @@ class SeatPage:
                         b.left-self.region.left:b.right-self.region.left]
             if looks_available(rgb):
                 available.setdefault(name, b)
-        for name in rank_seats(self.positions, list(available), self.doors, self.prioritize):
+        if self.prioritize and len(available) >= 3 and not self.map_analyzed:
+            self.map_analyzed = True
+            self.map_features = analyze_map(frame, (self.region.left, self.region.top), self.positions)
+            if self.map_features:
+                self.map_report(f"地图识别到 {len(self.map_features.entrances)} 处入口，"
+                                f"{len(self.map_features.aisles)} 个过道段。")
+            else:
+                self.map_report("当前画面未识别到入口或过道。")
+        for name in rank_seats(self.positions, list(available), self.doors, self.prioritize, self.map_features):
             b = available[name]
             # 地图被滚动或布局变化后，旧位置不能直接用来点击。
             elem = self.label(name, required=False)
@@ -366,7 +378,7 @@ class Panel:
         self.prioritize = tk.BooleanVar(value=preferences.get("prioritize", True))
         ttk.Checkbutton(frame, text="至少 3 个可见空位时，优先安静位置",
                         variable=self.prioritize).pack(anchor="w")
-        doors = ttk.LabelFrame(frame, text="门的位置（按座位图方向）", padding=8)
+        doors = ttk.LabelFrame(frame, text="手动补充门位（按座位图方向）", padding=8)
         doors.pack(fill="x", pady=(8, 8))
         self.door_fields = {}
         for index, (side, (label, choices)) in enumerate(DOOR_LABELS.items()):
@@ -380,6 +392,8 @@ class Panel:
         ttk.Label(frame,text="手动模式下，等待时再按 F8 刷新。F10 停止。").pack(anchor="w")
         self.status = tk.StringVar(value="就绪。默认只预选。")
         ttk.Label(frame,textvariable=self.status,wraplength=450).pack(anchor="w",pady=(10,2))
+        self.map_status = tk.StringVar()
+        ttk.Label(frame,textvariable=self.map_status,wraplength=450).pack(anchor="w")
         self.stop = threading.Event()
         self.refresh_now = threading.Event()
         self.messages = queue.Queue()
@@ -409,6 +423,7 @@ class Panel:
             return
         self.stop.clear()
         self.refresh_now.clear()
+        self.map_status.set("")
         secs = 0 if self.interval.get()=="手动" else int(self.interval.get().split()[0])
         submit = self.submit.get()
         prioritize = self.prioritize.get()
@@ -420,6 +435,7 @@ class Panel:
                     page = SeatPage.foreground()
                     page.prioritize = prioritize
                     page.doors = doors
+                    page.map_report = lambda summary: self.messages.put((summary,))
                     self.messages.put(f"正在检测 {len(page.numbers)} 个可见座号，F10 可停止。")
                     watch(page,self.stop,self.refresh_now,secs,submit,self.messages.put)
             except Exception as err:
@@ -439,7 +455,11 @@ class Panel:
             else:
                 self.down.discard(key)
         while not self.messages.empty():
-            self.status.set(self.messages.get_nowait())
+            message = self.messages.get_nowait()
+            if isinstance(message, tuple):
+                self.map_status.set(message[0])
+            else:
+                self.status.set(message)
         self.root.after(30,self.poll)
 
     def close(self):

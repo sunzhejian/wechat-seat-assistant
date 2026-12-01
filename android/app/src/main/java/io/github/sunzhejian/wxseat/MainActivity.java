@@ -24,6 +24,7 @@ public final class MainActivity extends Activity {
     private static final int[] INTERVALS = {1000, 2000, 3000, 5000, 10000};
     private TextView status;
     private TextView inspection;
+    private TextView mapStatus;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -62,6 +63,8 @@ public final class MainActivity extends Activity {
         add(panel, check, 4);
         inspection = text("", 14);
         add(panel, inspection, 6);
+        mapStatus = text("", 14);
+        add(panel, mapStatus, 0);
 
         add(panel, text("刷新间隔", 17), 22);
         Spinner refresh = new Spinner(this);
@@ -97,7 +100,7 @@ public final class MainActivity extends Activity {
                 preferences.edit().putBoolean(SeatPreference.ENABLED, checked).apply());
         add(panel, quiet, 14);
 
-        add(panel, text("门的位置按座位图方向设置", 17), 14);
+        add(panel, text("自动识别入口，也可手动补充门位", 17), 14);
         for (SeatPreference.Side side : SeatPreference.Side.values()) {
             LinearLayout line = new LinearLayout(this);
             line.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -130,6 +133,9 @@ public final class MainActivity extends Activity {
         refreshStatus();
         String last = SeatService.inspectionSummary();
         if (last != null) inspection.setText(last);
+        String map = SeatService.visionSummary();
+        mapStatus.setText(map == null ? "" : map);
+        mapStatus.setVisibility(map == null ? android.view.View.GONE : android.view.View.VISIBLE);
     }
 
     private void refreshStatus() {
