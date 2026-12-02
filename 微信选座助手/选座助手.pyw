@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from map_vision import analyze_map
+from mail_alert import MailConfig, send_mail, success_message
 from seat_preference import DOOR_LABELS, Position, rank_seats
+from room_roster import ROOM, normalize, visible_rooms
 
 ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 
@@ -40,6 +42,9 @@ SEAT_TAKEN_NOTICE = re.compile(
 )
 SUCCESS_NOTICE = re.compile(r"(?:^|[\r\n\ufffc])\s*预约成功\s*(?:$|[\r\n\ufffc])")
 SELECTION_TIMEOUT = .65
+ROOM_LIST = "/pages/reserve/index"
+SEAT_MAP = "/pages/reserve/seatMap"
+HOME_ROUTES = {"", "/", "/pages/index/index"}
 PREFERENCE_FILE = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "WechatSeatAssistant" / "seats.json"
 
 
@@ -81,27 +86,23 @@ def looks_blue(rgb):
     return np.mean((b > 205) & (g > 100) & (b - r > 75)) > .35
 
 
-class SeatPage:
-    def __init__(self, hwnd):
+class WechatPage:
+    def __init__(self, hwnd, doc=None):
         self.hwnd = hwnd
-        self.prioritize = True
-        self.doors = {}
-        self.map_report = lambda _: None
         self.ui = _AutomationClient.instance().IUIAutomation
-        self.doc = self.document()
-        self.identity = self.route()
-        self.check()
-        self.rebuild()
+        self.doc = doc if doc is not None else self.document()
 
     def document(self):
         root = auto.ControlFromHandle(self.hwnd)
-        doc = root.Element.FindFirst(4, self.ui.CreatePropertyCondition(30003, 50030))
+        condition = self.ui.CreateAndCondition(self.ui.CreatePropertyCondition(30003, 50030),
+                                                self.ui.CreatePropertyCondition(30022, False))
+        doc = root.Element.FindFirst(4, condition)
         if not doc:
-            raise ValueError("请把电脑微信的自习室座位图放在最前面。")
+            raise ValueError("请把电脑微信的选座网页放在最前面。")
         return auto.Control.CreateControlFromElement(doc)
 
-    @staticmethod
-    def foreground():
+    @classmethod
+    def foreground(cls):
         hwnd = win32gui.GetForegroundWindow()
         _, pid = win32process.GetWindowThreadProcessId(hwnd)
         h = win32api.OpenProcess(0x0410, False, pid)
@@ -110,8 +111,8 @@ class SeatPage:
         finally:
             h.Close()
         if process != "wechatappex.exe":
-            raise ValueError("先切到电脑微信的自习室座位图，再按 F8。")
-        return SeatPage(hwnd)
+            raise ValueError("先切到电脑微信的自习室列表或座位图，再按 F8。")
+        return cls(hwnd)
 
     def location(self):
         url = urlsplit(self.doc.GetValuePattern().Value)
@@ -120,6 +121,106 @@ class SeatPage:
             raise ValueError("当前页不属于「我去图书馆」。")
         route = urlsplit(url.fragment)
         return route.path, parse_qs(route.query, keep_blank_values=True)
+
+    def check_foreground(self):
+        if win32gui.GetForegroundWindow() != self.hwnd:
+            raise ValueError("微信窗口失去焦点，已停止。")
+
+    def check(self):
+        self.check_foreground()
+        if self.doc.IsOffscreen:
+            raise ValueError("选座网页不可见，已停止。")
+        self.location()
+
+    def words(self):
+        return self.doc.GetTextPattern().DocumentRange.GetText(-1) or ""
+
+    def text_controls(self, restricted=None):
+        area = restricted if restricted is not None else Box.from_rect(self.doc.BoundingRectangle)
+        request = self.ui.CreateCacheRequest()
+        request.AutomationElementMode = 0
+        for prop in (30005, 30001):
+            request.AddProperty(prop)
+        condition = self.ui.CreatePropertyCondition(30003, 50020)
+        if restricted is None:
+            condition = self.ui.CreateOrCondition(condition, self.ui.CreatePropertyCondition(30003, 50000))
+        result = self.doc.Element.FindAllBuildCache(4, condition, request)
+        for i in range(result.Length):
+            raw = result.GetElement(i)
+            name, bounds = raw.CachedName or "", Box.from_rect(raw.CachedBoundingRectangle)
+            if name and bounds.inside(area):
+                yield name, bounds
+
+    def click(self, b, stop, paths=None):
+        self.check()
+        if paths is not None and self.location()[0] not in paths:
+            raise ValueError("选座页已切换，已停止。")
+        x, y = self.visible_target(b)
+        if stop.is_set():
+            return False
+        win32api.SetCursorPos((x, y))
+        if stop.is_set() or win32gui.GetForegroundWindow() != self.hwnd:
+            return False
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
+        try:
+            stop.wait(.035)
+        finally:
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+        return True
+
+    def visible_target(self, bounds):
+        point = bounds.center
+        hit = win32gui.WindowFromPoint(point)
+        if not hit or win32gui.GetAncestor(hit, 2) != self.hwnd:
+            raise ValueError("控件被其他窗口遮挡，已停止。")
+        return point
+
+    def activate_control(self, label, bounds, stop, paths):
+        """优先使用网页控件自身的「按」动作，再使用同一个可见坐标。"""
+        self.check()
+        if self.location()[0] not in paths or stop.is_set():
+            return False
+        x, y = self.visible_target(bounds)
+        try:
+            condition = self.ui.CreateAndCondition(self.ui.CreatePropertyCondition(30005, label),
+                                                    self.ui.CreatePropertyCondition(30022, False))
+            matches = self.doc.Element.FindAll(4, condition)
+            for i in range(matches.Length):
+                control = auto.Control.CreateControlFromElement(matches.GetElement(i))
+                if not control or Box.from_rect(control.BoundingRectangle) != bounds:
+                    continue
+                for _ in range(4):
+                    if not control or control.IsOffscreen or not control.IsEnabled:
+                        break
+                    rect = Box.from_rect(control.BoundingRectangle)
+                    if not (rect.left <= x < rect.right and rect.top <= y < rect.bottom
+                            and rect.bottom - rect.top <= max(72, 3 * (bounds.bottom - bounds.top))):
+                        break
+                    pattern = control.GetLegacyIAccessiblePattern()
+                    if pattern and pattern.DefaultAction in ("按", "单击", "点击", "Press", "Click"):
+                        self.check_foreground()
+                        if stop.is_set() or self.location()[0] not in paths:
+                            return False
+                        pattern.DoDefaultAction()
+                        return True
+                    control = control.GetParentControl()
+        except COMError:
+            # 如果动作调用期间网页已切换，交给调用方核对目标页面。
+            if self.location()[0] not in paths:
+                return True
+        return self.click(bounds, stop, paths)
+
+
+class SeatPage(WechatPage):
+    def __init__(self, hwnd, doc=None):
+        super().__init__(hwnd, doc)
+        self.prioritize = True
+        self.doors = {}
+        self.map_report = lambda _: None
+        self.room_name = ""
+        self.identity = self.route()
+        self.check()
+        self.rebuild()
 
     def route(self):
         path, params = self.location()
@@ -133,17 +234,15 @@ class SeatPage:
             raise ValueError("请从「选座」列表进入普通的当日座位图。")
         return lib_id[0]
 
-    def check_foreground(self):
-        if win32gui.GetForegroundWindow() != self.hwnd:
-            raise ValueError("微信窗口失去焦点，已停止。")
-
     def check(self):
         self.check_foreground()
         if self.doc.IsOffscreen or self.route() != self.identity:
             raise ValueError("座位页面已切换，已停止。")
 
     def label(self, name, required=True):
-        raw = self.doc.Element.FindFirst(4, self.ui.CreatePropertyCondition(30005, name))
+        condition = self.ui.CreateAndCondition(self.ui.CreatePropertyCondition(30005, name),
+                                                self.ui.CreatePropertyCondition(30022, False))
+        raw = self.doc.Element.FindFirst(4, condition)
         if not raw:
             if required:
                 raise ValueError("座位图上找不到「" + name + "」。")
@@ -164,28 +263,14 @@ class SeatPage:
                           area.right, min(area.bottom, confirm.top))
         if self.region.bottom <= self.region.top or self.region.right <= self.region.left:
             raise ValueError("座位图未展开。")
-        request = self.ui.CreateCacheRequest()
-        for prop in (30005, 30001):
-            request.AddProperty(prop)
-        result = self.doc.Element.FindAllBuildCache(
-            4, self.ui.CreatePropertyCondition(30003, 50020), request)
-        self.numbers = []
-        for i in range(result.Length):
-            elem = result.GetElement(i)
-            name = elem.CachedName or ""
-            if re.fullmatch(r"[0-9]{1,5}", name):
-                b = Box.from_rect(elem.CachedBoundingRectangle)
-                if b.inside(self.region):
-                    self.numbers.append((name, b))
+        self.numbers = [(name, bounds) for name, bounds in self.text_controls(self.region)
+                        if re.fullmatch(r"[0-9]{1,5}", name)]
         if not self.numbers:
             raise ValueError("当前区域没有完整可见的座号，请在地图上滚动或缩小后再试。")
         self.positions = [Position(name, *b.center, b.right - b.left, b.bottom - b.top)
                           for name, b in self.numbers]
         self.map_features = None
         self.map_analyzed = False
-
-    def words(self):
-        return self.doc.GetTextPattern().DocumentRange.GetText(-1) or ""
 
     def page_status(self):
         words = self.words()
@@ -222,20 +307,37 @@ class SeatPage:
                 return name, b
         return None
 
-    def click(self, b, stop):
+    def advance_view(self, stop, downward):
+        """官网的滚轮是缩放。用座位图内部的纵向拖动查看下一屏。"""
         self.check()
-        x, y = b.center
-        hit = win32gui.WindowFromPoint((x, y))
-        if not hit or win32gui.GetAncestor(hit, 2) != self.hwnd:
-            raise ValueError("控件被其他窗口遮挡，已停止。")
         if stop.is_set():
             return False
-        win32api.SetCursorPos((x, y))
-        if stop.is_set() or win32gui.GetForegroundWindow() != self.hwnd:
+        before = tuple(self.numbers)
+        area = self.region
+        width, height = area.right - area.left, area.bottom - area.top
+        if width < 45 or height < 100:
             return False
+        x = area.left + round(width * .68)
+        upper, lower = area.top + round(height * .22), area.top + round(height * .83)
+        start, end = (lower, upper) if downward else (upper, lower)
+        for y in (start, end):
+            self.visible_target(Box(x, y, x + 1, y + 1))
+        win32api.SetCursorPos((x, start))
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
-        return True
+        try:
+            for step in range(1, 7):
+                if stop.wait(.014) or win32gui.GetForegroundWindow() != self.hwnd:
+                    break
+                y = round(start + (end - start) * step / 6)
+                self.visible_target(Box(x, y, x + 1, y + 1))
+                win32api.SetCursorPos((x, y))
+        finally:
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+        if stop.wait(.16):
+            return False
+        self.check()
+        self.rebuild()
+        return tuple(self.numbers) != before
 
     def update(self, stop):
         layout = self.layout()
@@ -289,8 +391,13 @@ def wait_for_booking(page, stop):
     return "待核对", "已手动停止" if stop.is_set() else "微信尚未显示明确的结果"
 
 
-def watch(page, stop, refresh_now, interval, submit, report):
-    refreshed = 0.
+def watch(page, stop, refresh_now, interval, submit, report, room_wait=None, on_booked=None):
+    # 从列表新打开的图已经加载过余位，先看一遍再刷新。
+    began = time.monotonic()
+    refreshed = began if room_wait is not None else 0.
+    refresh_count = 0
+    downward = True
+    view_done = False
     skipped = set()
     rejected_until = {}
     notice_deadline = 0.
@@ -306,16 +413,20 @@ def watch(page, stop, refresh_now, interval, submit, report):
             stop.wait(.1)
             continue
         notice_deadline = 0.
+        now = time.monotonic()
+        if room_wait is not None and now - began >= room_wait:
+            return "empty"
         if status == "加载中":
             stop.wait(.1)
             continue
-        now = time.monotonic()
-        if not refreshed or refresh_now.is_set() or (interval and now - refreshed >= interval):
+        if not refreshed or refresh_now.is_set() or (view_done and interval and now - refreshed >= interval):
             refresh_now.clear()
             if not page.update(stop):
                 break
             skipped.clear()
             refreshed = time.monotonic()
+            refresh_count += 1
+            view_done = False
             rejected_until = {seat: expiry for seat, expiry in rejected_until.items()
                               if expiry > refreshed}
             # 这里等网页绘制，随后只读本机屏幕。网络慢时仍持续检查。
@@ -339,6 +450,8 @@ def watch(page, stop, refresh_now, interval, submit, report):
                         state, detail = "待核对", str(err)
                     if state == "成功":
                         report(f"微信显示 {seat} 号预约成功，请到馆签到。")
+                        if on_booked:
+                            on_booked(page.room_name, seat)
                         return
                     if state != "已被占":
                         report(f"已提交 {seat} 号。{detail}，请在微信核对预约。")
@@ -352,9 +465,194 @@ def watch(page, stop, refresh_now, interval, submit, report):
                     break
                 skipped.add(seat)
                 report(f"{seat} 号未完成预选，继续等待。")
+        elif not view_done:
+            if page.advance_view(stop, downward):
+                continue
+            if stop.is_set():
+                break
+            view_done = True
+            downward = not downward
+            if room_wait is not None:
+                if refresh_count:
+                    return "empty"
+                refreshed = 0.
+                continue
         if stop.wait(.09):
             break
     report("已停止等待。")
+
+
+def navigation(elements):
+    tabs = {}
+    for name, bounds in elements:
+        name = normalize(name)
+        if name not in ("首页", "选座", "规则"):
+            continue
+        if name not in tabs or tabs[name].top < bounds.top:
+            tabs[name] = bounds
+    if tabs.keys() != {"首页", "选座", "规则"}:
+        return {}
+    home, rooms, rules = [tabs[name].center for name in ("首页", "选座", "规则")]
+    if not (home[0] < rooms[0] < rules[0] and max(home[1], rooms[1], rules[1]) - min(home[1], rooms[1], rules[1]) < 30):
+        return {}
+    return tabs
+
+
+def wait_for_page(page, paths, stop, ready=lambda: True, timeout=5.5):
+    deadline = time.monotonic() + timeout
+    renew_at = 0.
+    while not stop.is_set() and time.monotonic() < deadline:
+        page.check_foreground()
+        try:
+            if not page.doc.IsOffscreen and page.location()[0] in paths and ready():
+                return True
+        except COMError:
+            renew_at = 0.
+        now = time.monotonic()
+        if now >= renew_at:
+            renew_at = now + .35
+            try:
+                page.doc = page.document()
+                if not page.doc.IsOffscreen and page.location()[0] in paths and ready():
+                    return True
+            except (COMError, ValueError):
+                pass
+        stop.wait(.055)
+    return False
+
+
+def room_map(page, name, stop):
+    def ready():
+        words = page.words()
+        return name in words and "刷新" in words and "确认选座" in words and "加载中" not in words
+
+    if not wait_for_page(page, {SEAT_MAP}, stop, ready):
+        raise ValueError("微信未及时打开对应的座位图。")
+    # 地图标题比所有座号先绘制，短时间内允许补读座位控件。
+    deadline = time.monotonic() + 1.5
+    while not stop.is_set():
+        try:
+            return SeatPage(page.hwnd, page.doc)
+        except (COMError, ValueError):
+            if time.monotonic() >= deadline:
+                raise
+            page.check()
+            if page.location()[0] != SEAT_MAP:
+                raise
+            stop.wait(.06)
+    return None
+
+
+def watch_list(page, stop, refresh_now, interval, submit, report, configure, make_map=room_map, on_booked=None):
+    missed = {}
+    last_refresh = 0.
+    unreadable_since = None
+    def list_loaded():
+        words = page.words()
+        return "默认分组" in words and "加载中" not in words
+    report("正在查看可见自习室的余位。F10 可停止。")
+    while not stop.is_set():
+        try:
+            if page.location()[0] != ROOM_LIST:
+                raise ValueError("已离开自习室列表。")
+            page.check()
+            words = page.words()
+            elements = [] if "加载中" in words else list(page.text_controls())
+        except COMError:
+            if not wait_for_page(page, {ROOM_LIST}, stop, list_loaded, timeout=1.5):
+                raise ValueError("微信列表尚未恢复，等座已停止。")
+            continue
+        if notice := PAUSE_NOTICE.search(words):
+            raise ValueError("微信提示「" + notice.group() + "」，等座已停止。")
+        tabs = navigation(elements)
+        if not tabs:
+            unreadable_since = unreadable_since or time.monotonic()
+            if time.monotonic() - unreadable_since >= 5.5:
+                raise ValueError("无法定位自习室列表的底部标签。")
+            stop.wait(.08)
+            continue
+        unreadable_since = None
+        now = time.monotonic()
+        rooms = visible_rooms(elements, tabs["选座"].top)
+        room = next((room for room in rooms if room.vacancies > 0 and missed.get(room.name, 0) <= now), None)
+        if room:
+            if not page.click(room.bounds, stop, {ROOM_LIST}):
+                break
+            report(f"{room.name} 显示有余位，正在打开座位图。")
+            seat_page = make_map(page, room.name, stop)
+            if seat_page is None or stop.is_set():
+                break
+            seat_page.room_name = room.name
+            configure(seat_page)
+            if watch(seat_page, stop, refresh_now, interval or 1, submit, report,
+                     room_wait=8., on_booked=on_booked) != "empty":
+                return
+            missed[room.name] = time.monotonic() + 5
+            back = seat_page.label("返回")
+            back_bounds = Box.from_rect(back.BoundingRectangle)
+            if not seat_page.activate_control("返回", back_bounds, stop, {SEAT_MAP}):
+                break
+            page.doc = seat_page.doc
+            if (not wait_for_page(page, {ROOM_LIST}, stop, timeout=.85)
+                    and not stop.is_set() and page.location()[0] == SEAT_MAP):
+                seat_page.click(back_bounds, stop, {SEAT_MAP})
+            if not wait_for_page(page, {ROOM_LIST}, stop, list_loaded):
+                raise ValueError("微信未及时返回自习室列表。")
+            continue
+        if not last_refresh or refresh_now.is_set() or (interval and now - last_refresh >= interval):
+            refresh_now.clear()
+            last_refresh = now
+            if not page.activate_control("首页", tabs["首页"], stop, {ROOM_LIST}):
+                break
+            def home_loaded():
+                words = page.words()
+                return "加载中" not in words and any(s in words for s in ("常用座位", "您还没有选座", "待签到", "取消预定"))
+            if not wait_for_page(page, HOME_ROUTES, stop, home_loaded, timeout=.9):
+                if stop.is_set():
+                    break
+                if page.location()[0] == ROOM_LIST:
+                    # 微信可能忽略页面刚切换时的首个标签点击。
+                    continue
+                if not wait_for_page(page, HOME_ROUTES, stop, home_loaded):
+                    raise ValueError("微信首页未及时加载。")
+            if any(s in page.words() for s in ("待签到", "取消预定", "去签到", "正在使用", "退座")):
+                report("微信首页显示已有座位，已停止等座。")
+                return
+            if stop.wait(.15):
+                break
+            home_elements = list(page.text_controls())
+            home_tabs = navigation(home_elements)
+            entry = next((bounds for name, bounds in home_elements if normalize(name) == "去选座"), None)
+            target = home_tabs.get("选座") or entry
+            if target is None or not page.activate_control("选座" if target != entry else "去选座", target, stop, HOME_ROUTES):
+                break
+            if (not wait_for_page(page, {ROOM_LIST}, stop, timeout=1.2) and entry is not None
+                    and entry != target and page.location()[0] in HOME_ROUTES):
+                page.click(entry, stop, HOME_ROUTES)
+            if not wait_for_page(page, {ROOM_LIST}, stop, list_loaded):
+                raise ValueError("微信未及时刷新自习室列表。")
+            continue
+        stop.wait(.12)
+    report("已停止等待。")
+
+
+def watch_foreground(stop, refresh_now, interval, submit, report, configure, on_booked=None):
+    page = WechatPage.foreground()
+    path, _ = page.location()
+    if path == ROOM_LIST:
+        watch_list(page, stop, refresh_now, interval or 1, submit, report, configure, on_booked=on_booked)
+        return
+    if path != SEAT_MAP:
+        raise ValueError("请打开微信自习室列表或座位图。")
+    seat_page = SeatPage(page.hwnd, page.doc)
+    if on_booked:
+        for line in seat_page.words().splitlines():
+            if title := ROOM.fullmatch(normalize(line)):
+                seat_page.room_name = title.group(1)
+                break
+    configure(seat_page)
+    report(f"正在检测 {len(seat_page.numbers)} 个可见座号。F10 可停止。")
+    watch(seat_page, stop, refresh_now, interval, submit, report, on_booked=on_booked)
 
 
 class Panel:
@@ -363,12 +661,12 @@ class Panel:
         root.title("微信当日选座助手")
         frame = ttk.Frame(root, padding=16)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="打开电脑微信的座位图，按 F8 开始。", font=("Microsoft YaHei UI",12)).pack(anchor="w")
-        ttk.Label(frame, text="检测当前可见座号。先调整地图缩放和位置，等待时保持微信在前台。").pack(anchor="w", pady=(6,12))
+        ttk.Label(frame, text="打开微信自习室列表或座位图，按 F8 开始。", font=("Microsoft YaHei UI",12)).pack(anchor="w")
+        ttk.Label(frame, text="列表有余位就进房间，首屏无空座时继续往下翻。保持微信在前台。").pack(anchor="w", pady=(6,12))
         self.interval = tk.StringVar(value="手动")
         row = ttk.Frame(frame)
         row.pack(anchor="w")
-        ttk.Label(row, text="点击网页「刷新」").pack(side="left")
+        ttk.Label(row, text="刷新间隔").pack(side="left")
         ttk.Combobox(row, state="readonly", width=8, textvariable=self.interval,
                      values=("手动","1 秒","2 秒","3 秒","5 秒","10 秒")).pack(side="left",padx=8)
         self.submit = tk.BooleanVar(value=False)
@@ -389,11 +687,16 @@ class Panel:
             field.current(slot if isinstance(slot, int) and 0 <= slot < len(choices) else 0)
             field.grid(row=row, column=2 * column + 1, sticky="w", padx=(0, 12), pady=2)
             self.door_fields[side] = field
-        ttk.Label(frame,text="手动模式下，等待时再按 F8 刷新。F10 停止。").pack(anchor="w")
+        ttk.Label(frame,text="列表默认每秒检查。座位图手动模式下再按 F8 刷新，F10 停止。").pack(anchor="w")
         self.status = tk.StringVar(value="就绪。默认只预选。")
         ttk.Label(frame,textvariable=self.status,wraplength=450).pack(anchor="w",pady=(10,2))
         self.map_status = tk.StringVar()
         ttk.Label(frame,textvariable=self.map_status,wraplength=450).pack(anchor="w")
+        mail_row = ttk.Frame(frame)
+        mail_row.pack(fill="x", pady=(8, 0))
+        ttk.Button(mail_row, text="QQ 邮箱提醒", command=self.open_mail_settings).pack(side="left")
+        self.mail_status = tk.StringVar(value="已启用" if MailConfig.load().enabled else "未启用")
+        ttk.Label(mail_row, textvariable=self.mail_status, wraplength=380).pack(side="left", padx=8)
         self.stop = threading.Event()
         self.refresh_now = threading.Event()
         self.messages = queue.Queue()
@@ -401,6 +704,65 @@ class Panel:
         self.down = set()
         root.protocol("WM_DELETE_WINDOW",self.close)
         self.poll()
+
+    def open_mail_settings(self):
+        window = tk.Toplevel(self.root)
+        window.title("QQ 邮箱提醒")
+        window.transient(self.root)
+        frame = ttk.Frame(window, padding=16)
+        frame.pack(fill="both", expand=True)
+        saved = MailConfig.load()
+        address = tk.StringVar(value=saved.address)
+        code = tk.StringVar()
+        enabled = tk.BooleanVar(value=saved.enabled)
+        ttk.Label(frame, text="QQ 邮箱（发件和收件地址相同）").pack(anchor="w")
+        ttk.Entry(frame, textvariable=address, width=42).pack(fill="x", pady=(4, 10))
+        ttk.Label(frame, text="SMTP 授权码").pack(anchor="w")
+        code_field = ttk.Entry(frame, textvariable=code, show="•", width=42)
+        code_field.pack(fill="x", pady=(4, 5))
+        note = tk.StringVar(value="授权码已保存，留空可沿用。" if saved.protected_code
+                            else "请从 QQ 邮箱生成 SMTP 授权码，在这里输入。")
+        ttk.Label(frame, textvariable=note, wraplength=380).pack(anchor="w")
+        ttk.Checkbutton(frame, text="预约成功后自动发送邮件", variable=enabled).pack(anchor="w", pady=10)
+        ttk.Label(frame, textvariable=self.mail_status, wraplength=380).pack(anchor="w", pady=(0, 6))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+
+        def save():
+            try:
+                updated = MailConfig.edited(address.get(), code.get(), enabled.get(), MailConfig.load())
+                updated.save()
+            except ValueError as err:
+                self.mail_status.set(str(err))
+                return None
+            except (OSError, win32api.error):
+                self.mail_status.set("保存失败，请检查 Windows 用户配置目录。")
+                return None
+            code.set("")
+            self.mail_status.set("已保存并启用提醒。" if updated.enabled else "已保存，自动提醒关闭。")
+            if updated.protected_code:
+                note.set("授权码已保存，留空可沿用。")
+            return updated
+
+        def test():
+            config = save()
+            if config:
+                self.deliver_mail(config, "微信选座助手测试邮件", "邮箱提醒已连通。本邮件没有进行任何选座或预约。")
+
+        ttk.Button(buttons, text="保存设置", command=save).pack(side="left")
+        ttk.Button(buttons, text="发送测试邮件", command=test).pack(side="left", padx=8)
+        code_field.focus_set()
+
+    def deliver_mail(self, config, subject, body):
+        self.messages.put(("mail", "正在发送邮件…"))
+        def run():
+            try:
+                send_mail(config, subject, body)
+            except ValueError as err:
+                self.messages.put(("mail", str(err)))
+            else:
+                self.messages.put(("mail", "QQ 邮箱已接受提醒邮件。"))
+        threading.Thread(target=run, daemon=True).start()
 
     @staticmethod
     def load_preferences():
@@ -427,17 +789,20 @@ class Panel:
         secs = 0 if self.interval.get()=="手动" else int(self.interval.get().split()[0])
         submit = self.submit.get()
         prioritize = self.prioritize.get()
+        mail = MailConfig.load()
         doors = {side: field.current() for side, field in self.door_fields.items()}
         self.save_preferences(doors)
+        def configure(page):
+            page.prioritize = prioritize
+            page.doors = doors
+            page.map_report = lambda summary: self.messages.put(("map", summary))
+        def booked(room, seat):
+            self.deliver_mail(mail, *success_message(room, seat))
         def run():
             try:
                 with auto.UIAutomationInitializerInThread():
-                    page = SeatPage.foreground()
-                    page.prioritize = prioritize
-                    page.doors = doors
-                    page.map_report = lambda summary: self.messages.put((summary,))
-                    self.messages.put(f"正在检测 {len(page.numbers)} 个可见座号，F10 可停止。")
-                    watch(page,self.stop,self.refresh_now,secs,submit,self.messages.put)
+                    watch_foreground(self.stop, self.refresh_now, secs, submit, self.messages.put,
+                                     configure, booked if mail.enabled else None)
             except Exception as err:
                 self.messages.put(f"已停止：{err}")
         self.worker=threading.Thread(target=run,daemon=True)
@@ -457,7 +822,8 @@ class Panel:
         while not self.messages.empty():
             message = self.messages.get_nowait()
             if isinstance(message, tuple):
-                self.map_status.set(message[0])
+                field, value = message
+                (self.mail_status if field == "mail" else self.map_status).set(value)
             else:
                 self.status.set(message)
         self.root.after(30,self.poll)
