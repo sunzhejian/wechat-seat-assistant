@@ -50,11 +50,11 @@ public final class MainActivity extends Activity {
         add(panel, settings, 12);
 
         Button check = new Button(this);
-        check.setText("检测微信座位图");
+        check.setText("检测微信选座页面");
         check.setOnClickListener(view -> {
             if (SeatService.connected()) {
                 SeatService.beginInspection();
-                inspection.setText("请切回微信，进入具体自习室的座位图，查看页面顶部状态。");
+                inspection.setText("请切回微信，在自习室列表或座位图顶部查看状态。");
             } else {
                 refreshStatus();
                 inspection.setText("服务尚未启动。启用无障碍后再检测。");
@@ -123,7 +123,7 @@ public final class MainActivity extends Activity {
             line.addView(field, new LinearLayout.LayoutParams(0, dp(44), 1.35f));
             add(panel, line, 2);
         }
-        add(panel, text("打开微信里的当日自习室座位图，点页面顶部的「开始选座」。没看到按钮时，先用上面的「检测微信座位图」。默认只预选。", 16), 22);
+        add(panel, text("在微信自习室列表点「开始等空位」，助手会用首页和选座标签更新列表，进入有空位的自习室。也可直接在当日座位图点「开始选座」。默认只预选。", 16), 22);
         add(panel, text("能在 30 分钟内到馆签到时，再开启自动确认。", 14), 10);
         add(panel, text("座位画面只在手机本机用于识别，切到其他应用会结束等待。", 14), 12);
     }
