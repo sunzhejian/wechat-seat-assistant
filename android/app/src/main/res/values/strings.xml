@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">微信选座助手</string>
+    <string name="install_update">安装更新  v%1$s</string>
     <string name="service_description">仅在手动启动后读取微信座位图，在设备上识别空位并操作已开启的选座功能。</string>
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>

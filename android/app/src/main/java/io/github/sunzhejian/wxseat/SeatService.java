@@ -30,6 +30,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 
 public final class SeatService extends AccessibilityService {
     private static final String WECHAT = "com.tencent.mm";
@@ -136,6 +138,14 @@ public final class SeatService extends AccessibilityService {
                     || (element.key.startsWith(room) && element.key.endsWith("楼")));
         }
 
+        String roomName() {
+            for (Element element : elements) {
+                String name = RoomRoster.roomName(element.key);
+                if (!name.isEmpty()) return name;
+            }
+            return "";
+        }
+
         Element legend() {
             Element marker = control("可选");
             if (marker != null && (control("有人") != null || control("已选") != null)) return marker;
@@ -174,6 +184,16 @@ public final class SeatService extends AccessibilityService {
                     && (legend == null || marker.bounds.bottom <= legend.bounds.bottom);
         }
 
+        int viewport() {
+            int hash = 1;
+            for (Element element : elements) {
+                if (!SeatLogic.NUMBER.matcher(element.name).matches()) continue;
+                hash = 31 * hash + element.name.hashCode();
+                hash = 31 * hash + element.bounds.hashCode();
+            }
+            return hash;
+        }
+
         boolean success(String seat) {
             return labels.contains("预约成功")
                     || (labels.contains(seat + "号") && labels.contains("签到帮助")
@@ -189,12 +209,17 @@ public final class SeatService extends AccessibilityService {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable tick = this::tick;
     private final Map<String, Long> rejected = new HashMap<>();
+    private final Map<String, Long> emptyRooms = new HashMap<>();
     private TextView overlay;
     private WindowManager windows;
     private Phase phase = Phase.IDLE;
     private boolean scheduled, screenshotPending, autoConfirm;
     private boolean quietSeats;
     private boolean listReady;
+    private boolean fromList, panEnabled, lookDown, refreshNeeded;
+    private Integer viewportBeforePan;
+    private int moves;
+    private long mapUnreadyUntil;
     private long lastListRefresh;
     private String enteringRoom = "";
     private final Map<SeatPreference.Side, Integer> doors = new EnumMap<>(SeatPreference.Side.class);
@@ -257,10 +282,14 @@ public final class SeatService extends AccessibilityService {
                 checkResult(page, now);
             } else if (waitingForRooms()) {
                 processRooms(page, now, map);
-            } else if (page.windowId != selectedWindow || (!map && phase == Phase.SCAN)
-                    || page.control("确认选座") == null) {
+            } else if (page.windowId != selectedWindow || (!enteringRoom.isEmpty()
+                    && !page.roomName().isEmpty() && !page.inRoom(enteringRoom))) {
                 finish("座位图已切换，等待已停止。");
+            } else if ((!map && phase == Phase.SCAN) || page.control("确认选座") == null) {
+                if (mapUnreadyUntil == 0) mapUnreadyUntil = now + 1500;
+                if (now >= mapUnreadyUntil) finish("座位图暂时不可读，已停止。请调整地图后重新开始。");
             } else {
+                mapUnreadyUntil = 0;
                 processMap(page, now);
             }
         }
@@ -283,9 +312,7 @@ public final class SeatService extends AccessibilityService {
         }
         if (phase == Phase.TO_ROOM) {
             if (map && page.inRoom(enteringRoom)) {
-                selectedWindow = page.windowId;
-                lastRefresh = lastScreenshot = scanAfter = 0;
-                phase = Phase.SCAN;
+                enterMap(page);
             }
             return;
         }
@@ -306,7 +333,7 @@ public final class SeatService extends AccessibilityService {
             return;
         }
         for (RoomRoster.Room room : page.rooms()) {
-            if (room.vacancies() <= 0) continue;
+            if (room.vacancies() <= 0 || emptyRooms.getOrDefault(room.name(), 0L) > now) continue;
             enteringRoom = room.name();
             var title = room.title();
             navigate(page, new Rect(title.left(), title.top(), title.right(), title.bottom()), Phase.TO_ROOM, now);
@@ -316,6 +343,21 @@ public final class SeatService extends AccessibilityService {
             lastListRefresh = now;
             navigate(page, page.tab("首页").bounds, Phase.TO_HOME, now);
         }
+    }
+
+    private void enterMap(Page page) {
+        selectedWindow = page.windowId;
+        selectedSeat = "";
+        rejected.clear();
+        lastRefresh = lastScreenshot = scanAfter = occupiedUntil = mapUnreadyUntil = 0;
+        visionLayout = List.of();
+        vision = null;
+        moves = 0;
+        viewportBeforePan = null;
+        lookDown = true;
+        // 由列表刚进入时，先检查首屏。用户直接启动的座位图可能已过时。
+        refreshNeeded = !fromList;
+        phase = Phase.SCAN;
     }
 
     private void navigate(Page page, Rect target, Phase destination, long now) {
@@ -356,26 +398,32 @@ public final class SeatService extends AccessibilityService {
             }
             return;
         }
-        if (page.labels.contains("加载中")) return;
-        if (lastRefresh == 0 || now - lastRefresh >= interval) {
+        if (page.labels.contains("加载中") || screenshotPending || now < scanAfter) return;
+        if (refreshNeeded) {
+            if (lastRefresh != 0 && now - lastRefresh < interval) return;
             if (!tap(page, page.control("刷新").bounds)) {
                 finish("刷新按钮不可操作。");
                 return;
             }
             lastRefresh = now;
+            refreshNeeded = false;
             scanAfter = now + 140;
-            rejected.entrySet().removeIf(entry -> entry.getValue() <= now);
             return;
         }
-        if (now >= scanAfter && now - lastScreenshot >= SCREENSHOT_INTERVAL && !screenshotPending) {
-            scan();
+        rejected.entrySet().removeIf(entry -> entry.getValue() <= now);
+        if (now - lastScreenshot >= SCREENSHOT_INTERVAL) {
+            scan(page.viewport());
         }
     }
 
     private void checkResult(Page page, long now) {
         SeatLogic.Feedback feedback = SeatLogic.feedback(page.text.toString(), page.success(selectedSeat));
         switch (feedback) {
-            case SUCCESS -> finish("微信显示 " + selectedSeat + " 号预约成功，请到馆签到。");
+            case SUCCESS -> {
+                String room = enteringRoom, seat = selectedSeat;
+                finish("微信显示 " + seat + " 号预约成功，请到馆签到。");
+                MailAlert.booked(this, room, seat);
+            }
             case PAUSE -> finish("已点击确认。请在微信查看冷却期、限频或验证提示。");
             case TAKEN -> {
                 if (!page.map() || page.windowId != selectedWindow) {
@@ -392,7 +440,7 @@ public final class SeatService extends AccessibilityService {
         }
     }
 
-    private void scan() {
+    private void scan(int viewport) {
         long session = generation;
         long scanRefresh = lastRefresh;
         screenshotPending = true;
@@ -403,7 +451,7 @@ public final class SeatService extends AccessibilityService {
                     if (session != generation || phase != Phase.SCAN || scanRefresh != lastRefresh) return;
                     screenshotPending = false;
                     Page page = readPage();
-                    if (page == null || page.windowId != selectedWindow || !page.map()
+                    if (page == null || page.windowId != selectedWindow || !page.map() || page.viewport() != viewport
                             || page.labels.contains("加载中")
                             || SeatLogic.feedback(page.text.toString(), false) != SeatLogic.Feedback.WAIT) return;
                     Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
@@ -481,25 +529,79 @@ public final class SeatService extends AccessibilityService {
                 selectedSeat = seat;
                 deadline = SystemClock.uptimeMillis() + SELECTION_TIMEOUT;
                 phase = Phase.PRESELECT;
+                viewportBeforePan = null;
                 return;
             }
+        }
+        advanceMap(page);
+    }
+
+    private void advanceMap(Page page) {
+        long now = SystemClock.uptimeMillis();
+        if (fromList && lastRefresh == 0) {
+            refreshNeeded = true;
+            return;
+        }
+        int view = page.viewport();
+        boolean reachedEdge = viewportBeforePan != null && viewportBeforePan == view;
+        if (panEnabled && !reachedEdge && moves < 24 && pan(page)) {
+            viewportBeforePan = view;
+            moves++;
+            scanAfter = now + 400;
+            return;
+        }
+
+        viewportBeforePan = null;
+        moves = 0;
+        lookDown = !lookDown;
+        if (fromList) {
+            Element back = page.control("返回");
+            if (back == null) {
+                finish("本房间暂未找到空位。请回到自习室列表继续等座。");
+                return;
+            }
+            emptyRooms.put(enteringRoom, now + 5000);
+            navigate(page, back.bounds, Phase.TO_ROOMS, now);
+        } else {
+            refreshNeeded = true;
+        }
+    }
+
+    private boolean pan(Page page) {
+        int top = page.legend().bounds.bottom;
+        int bottom = page.control("确认选座").bounds.top;
+        if (bottom - top < dp(120)) return false;
+        Rect screen = activeBounds(page);
+        if (screen == null) return false;
+        int x = screen.left + screen.width() * 2 / 3;
+        int upper = top + (bottom - top) / 5;
+        int lower = bottom - (bottom - top) / 5;
+        if (!screen.contains(x, upper) || !screen.contains(x, lower)
+                || obscured(new Rect(x - 1, upper, x + 1, lower))) return false;
+        Path path = new Path();
+        path.moveTo(x, lookDown ? lower : upper);
+        path.lineTo(x, lookDown ? upper : lower);
+        return dispatchGesture(new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(path, 0, 190)).build(), null, null);
+    }
+
+    private Rect activeBounds(Page page) {
+        AccessibilityNodeInfo current = wechatRoot();
+        if (current == null) return null;
+        try {
+            if (current.getWindowId() != page.windowId) return null;
+            Rect rootBounds = new Rect();
+            current.getBoundsInScreen(rootBounds);
+            return rootBounds;
+        } finally {
+            current.recycle();
         }
     }
 
     private boolean tap(Page page, Rect target) {
         if (target.isEmpty() || overlayBounds().contains(target.centerX(), target.centerY())) return false;
-        AccessibilityNodeInfo current = wechatRoot();
-        if (current == null) return false;
-        try {
-            if (current.getWindowId() != page.windowId) {
-                return false;
-            }
-            Rect rootBounds = new Rect();
-            current.getBoundsInScreen(rootBounds);
-            if (!rootBounds.contains(target.centerX(), target.centerY())) return false;
-        } finally {
-            current.recycle();
-        }
+        Rect screen = activeBounds(page);
+        if (screen == null || !screen.contains(target.centerX(), target.centerY())) return false;
         Path path = new Path();
         path.moveTo(target.centerX(), target.centerY());
         return dispatchGesture(new GestureDescription.Builder()
@@ -603,21 +705,19 @@ public final class SeatService extends AccessibilityService {
         SharedPreferences preferences = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         interval = Math.max(1000, preferences.getInt(MainActivity.INTERVAL, 1000));
         autoConfirm = preferences.getBoolean(MainActivity.AUTO, false);
+        panEnabled = preferences.getBoolean(MainActivity.PAN, true);
         quietSeats = preferences.getBoolean(SeatPreference.ENABLED, true);
         for (SeatPreference.Side side : SeatPreference.Side.values()) {
             doors.put(side, preferences.getInt(side.key(), 0));
         }
-        selectedWindow = page.windowId;
-        selectedSeat = "";
-        lastRefresh = lastScreenshot = scanAfter = occupiedUntil = 0;
+        fromList = rooms;
         lastListRefresh = 0;
-        enteringRoom = "";
-        visionLayout = List.of();
-        vision = null;
+        enteringRoom = map ? page.roomName() : "";
         lastVision = null;
-        rejected.clear();
+        emptyRooms.clear();
         generation++;
-        phase = map ? Phase.SCAN : Phase.ROOMS;
+        if (map) enterMap(page);
+        else phase = Phase.ROOMS;
         updateOverlay();
         handler.removeCallbacks(tick);
         scheduled = false;
@@ -629,7 +729,12 @@ public final class SeatService extends AccessibilityService {
         phase = Phase.IDLE;
         screenshotPending = false;
         updateOverlay();
-        if (message != null) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        if (message != null) {
+            String when = LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm"));
+            getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit()
+                    .putString("last_result", "上次操作  " + when + "\n" + message).apply();
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        }
     }
 
     private void showOverlay(boolean show) {

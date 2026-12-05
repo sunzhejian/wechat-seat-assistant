@@ -21,6 +21,11 @@ final class RoomRoster {
     private static final Pattern COUNT = Pattern.compile("([0-9]{1,4})可选");
     private static final Pattern NUMBER = Pattern.compile("[0-9]{1,4}");
 
+    static String roomName(String key) {
+        var match = ROOM.matcher(key);
+        return match.matches() ? match.group(1) : "";
+    }
+
     static List<Room> visibleRooms(List<Text> texts, int navTop) {
         List<Text> titles = new ArrayList<>();
         for (Text text : texts) {
