@@ -1,14 +1,45 @@
 package io.github.sunzhejian.wxseat;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.IntBinaryOperator;
 
 final class RosterRefresh {
     enum Tab { HOME, ROOMS }
     record Label(String text, SeatLogic.Box box) {}
-    record Screen(Tab active, SeatLogic.Box home, SeatLogic.Box rooms, SeatLogic.Box heading) {}
+    record Screen(Tab active, List<SeatLogic.Box> tabs, SeatLogic.Box heading, SeatLogic.Box window) {
+        Screen(Tab active, List<SeatLogic.Box> tabs, SeatLogic.Box heading) {
+            this(active, tabs, heading, null);
+        }
+
+        /** 返回目标底部标签文字框。 */
+        SeatLogic.Box destination() {
+            return tabs.get(active == Tab.ROOMS ? 0 : 1);
+        }
+
+        /**
+         * 返回目标标签图标中心的可点击区域，避开手机最底端（~98.5% 屏高）的全面屏手势区。
+         */
+        SeatLogic.Box tapTarget() {
+            return iconTarget(destination(), window);
+        }
+    }
 
     private static final List<String> TABS = List.of("首页", "选座", "规则", "我的");
+
+    static SeatLogic.Box iconTarget(SeatLogic.Box label, SeatLogic.Box window) {
+        int textHeight = Math.max(1, label.bottom() - label.top());
+        int top = label.top() - Math.round(textHeight * 1.6f);
+        int bottom = label.top() - Math.round(textHeight * 0.1f);
+        if (window != null) {
+            top = Math.max(window.top(), top);
+            bottom = Math.min(window.bottom(), bottom);
+        }
+        if (bottom <= top) {
+            return label;
+        }
+        return new SeatLogic.Box(label.left(), top, label.right(), bottom);
+    }
 
     static Screen identify(List<Label> labels, SeatLogic.Box window, IntBinaryOperator pixel) {
         int height = window.bottom() - window.top();
@@ -17,6 +48,7 @@ final class RosterRefresh {
         SeatLogic.Box[] tabs = new SeatLogic.Box[TABS.size()];
         SeatLogic.Box roomGroup = null;
         SeatLogic.Box homeContent = null;
+        SeatLogic.Box homeFallback = null;
         for (Label label : labels) {
             SeatLogic.Box box = label.box();
             int centerX = (box.left() + box.right()) / 2;
@@ -30,28 +62,132 @@ final class RosterRefresh {
                 if (tabs[tabIndex] == null || tabs[tabIndex].top() < box.top()) tabs[tabIndex] = box;
             } else if (yRatio < .32f && text.contains("默认分组")) {
                 roomGroup = box;
-            } else if (yRatio > .035f && yRatio < .83f
-                    && (text.equalsIgnoreCase("webtraceintcom") || text.endsWith("大学")
-                    || text.contains("常用座位") || text.contains("还没有选座") || text.contains("去选座")
-                    || text.contains("明日预约") || text.contains("积分商城")
+            } else if (yRatio > .10f && yRatio < .83f
+                    && (text.endsWith("大学") || text.contains("常用座位") || text.contains("还没有选座")
+                    || text.contains("去选座") || text.contains("明日预约") || text.contains("积分商城")
                     || text.contains("监督占座") || text.contains("排行榜")
                     || text.contains("待签到") || text.contains("正在使用"))) {
                 if (homeContent == null) homeContent = box;
+            } else if (yRatio > .035f && yRatio < .16f && text.equalsIgnoreCase("webtraceintcom")) {
+                if (homeFallback == null) homeFallback = box;
             }
         }
-        int active = -1;
+        if (homeContent == null) homeContent = homeFallback;
         for (int i = 0; i < tabs.length; i++) {
             SeatLogic.Box tab = tabs[i];
-            if (tab == null || Math.abs(tab.bottom() - tabs[0].bottom()) > height * .025f) return null;
-            if (!isBlueTab(tab, window, pixel)) continue;
+            if (tab == null || tab.left() < window.left() || tab.right() > window.right()
+                    || tab.bottom() > window.bottom() || tab.top() < window.top()
+                    || tab.right() <= tab.left() || tab.bottom() <= tab.top()
+                    || Math.abs(tab.bottom() - tabs[0].bottom()) > height * .025f) return null;
+        }
+        List<SeatLogic.Box> footer = List.of(tabs);
+        Tab active = activeTab(footer, window, pixel);
+        if (active == Tab.HOME && homeContent != null && roomGroup == null) {
+            return new Screen(active, footer, homeContent, window);
+        }
+        if (active == Tab.ROOMS && roomGroup != null) return new Screen(active, footer, roomGroup, window);
+        return null;
+    }
+
+    private static Tab activeTab(List<SeatLogic.Box> tabs, SeatLogic.Box window, IntBinaryOperator pixel) {
+        int active = -1;
+        for (int i = 0; i < tabs.size(); i++) {
+            if (!isBlueTab(tabs.get(i), window, pixel)) continue;
             if (active != -1) return null;
             active = i;
         }
-        if (active == 0 && homeContent != null && roomGroup == null) {
-            return new Screen(Tab.HOME, tabs[0], tabs[1], homeContent);
+        return switch (active) {
+            case 0 -> Tab.HOME;
+            case 1 -> Tab.ROOMS;
+            default -> null;
+        };
+    }
+
+    // Label shapes stay in place when the active tab changes from gray to blue.
+    // Store a small contrast sample per label, never the full screenshot.
+    static final class Pattern {
+        private final Screen reference;
+        private final SeatLogic.Box window;
+        private final List<int[]> tabs;
+        private final int[] heading;
+
+        Pattern(Screen reference, SeatLogic.Box window, IntBinaryOperator pixel) {
+            this.reference = reference;
+            this.window = window;
+            tabs = new ArrayList<>();
+            for (SeatLogic.Box box : reference.tabs()) tabs.add(sample(box, window, pixel, 0, 0));
+            heading = reference.heading() == null ? null : sample(reference.heading(), window, pixel, 0, 0);
         }
-        if (active == 1 && roomGroup != null) return new Screen(Tab.ROOMS, tabs[0], tabs[1], roomGroup);
-        return null;
+
+        Screen match(SeatLogic.Box current, IntBinaryOperator pixel) {
+            if (!window.equals(current)) return null;
+            Tab active = activeTab(reference.tabs(), window, pixel);
+            if (active == null) return null;
+            for (int i = 0; i < tabs.size(); i++) {
+                // 容忍 WebView 渲染 ±1px 横移与 ±2px 纵移，以及灰↔蓝切换带来的轻微抗锯齿变化。
+                if (!matchesShifted(tabs.get(i), reference.tabs().get(i), window, pixel, .78)) return null;
+            }
+            if (heading == null) {
+                return active == reference.active() ? reference : null;
+            }
+            boolean sameHeading = matchesShifted(heading, reference.heading(), window, pixel, .80);
+            if (active == reference.active()) return sameHeading ? reference : null;
+            if (reference.active() == Tab.ROOMS && active == Tab.HOME && !sameHeading) {
+                return new Screen(Tab.HOME, reference.tabs(), null, window);
+            }
+            if (reference.active() == Tab.HOME && active == Tab.ROOMS && !sameHeading) {
+                return new Screen(Tab.ROOMS, reference.tabs(), null, window);
+            }
+            return null;
+        }
+    }
+
+    private static boolean matchesShifted(int[] template, SeatLogic.Box box, SeatLogic.Box window,
+                                          IntBinaryOperator pixel, double threshold) {
+        if (similar(template, sample(box, window, pixel, 0, 0), threshold)) return true;
+        for (int dy = -2; dy <= 2; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                if (similar(template, sample(box, window, pixel, dx, dy), threshold)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static int[] sample(SeatLogic.Box box, SeatLogic.Box window, IntBinaryOperator pixel, int dx, int dy) {
+        int columns = 24, rows = 16;
+        int minX = window.left(), maxX = window.right() - 1;
+        int minY = window.top(), maxY = window.bottom() - 1;
+        int[] ink = new int[columns * rows];
+        for (int row = 0; row < rows; row++) {
+            int y = clamp(box.top() + dy + row * (box.bottom() - box.top()) / rows, minY, maxY);
+            for (int col = 0; col < columns; col++) {
+                int x = clamp(box.left() + dx + col * (box.right() - box.left()) / columns, minX, maxX);
+                int rgb = pixel.applyAsInt(x, y);
+                ink[row * columns + col] = 255 - Math.min(rgb >> 16 & 255, Math.min(rgb >> 8 & 255, rgb & 255));
+            }
+        }
+        return ink;
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static boolean similar(int[] a, int[] b, double threshold) {
+        // Normalized correlation rejects blank, covered or shifted labels while tolerating a change of ink color.
+        double sumA = 0, sumB = 0, aa = 0, bb = 0, ab = 0;
+        for (int i = 0; i < a.length; i++) {
+            sumA += a[i];
+            sumB += b[i];
+            aa += a[i] * a[i];
+            bb += b[i] * b[i];
+            ab += a[i] * b[i];
+        }
+        double varianceA = aa - sumA * sumA / a.length;
+        double varianceB = bb - sumB * sumB / a.length;
+        return varianceA > 20 * a.length && varianceB > 20 * b.length
+                && ab - sumA * sumB / a.length > threshold * Math.sqrt(varianceA * varianceB);
     }
 
     private static boolean isBlueTab(SeatLogic.Box tab, SeatLogic.Box window, IntBinaryOperator pixel) {

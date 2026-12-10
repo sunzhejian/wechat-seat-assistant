@@ -7,6 +7,7 @@ import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.os.SystemClock;
 
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.text.Text;
@@ -24,41 +25,42 @@ import java.util.function.Consumer;
 /** Reads the bottom navigation on the device when WeChat omits its accessibility controls. */
 final class VisualRosterReader implements AutoCloseable {
     record Result(RosterRefresh.Screen screen, boolean paused) {}
-    private record Mark(Rect bounds, int[] pixels) {
-        boolean matches(Bitmap image) {
-            int[] current = sample(image, bounds);
-            int changed = 0;
-            for (int i = 0; i < pixels.length; i++) {
-                int a = pixels[i], b = current[i];
-                if (Math.abs(Color.red(a) - Color.red(b)) > 28
-                        || Math.abs(Color.green(a) - Color.green(b)) > 28
-                        || Math.abs(Color.blue(a) - Color.blue(b)) > 28) changed++;
-            }
-            return changed <= pixels.length / 20;
-        }
-    }
-    private record ScreenPattern(Rect window, RosterRefresh.Screen screen, List<Mark> marks) {}
+
+    private static final long FRESH_OCR_LIMIT_MS = 1200;
 
     private final TextRecognizer recognizer = TextRecognition.getClient(
             new ChineseTextRecognizerOptions.Builder().build());
-    private final Map<RosterRefresh.Tab, ScreenPattern> patterns = new EnumMap<>(RosterRefresh.Tab.class);
+    private final Map<RosterRefresh.Tab, RosterRefresh.Pattern> patterns = new EnumMap<>(RosterRefresh.Tab.class);
+    private boolean missedFrame;
 
-    void read(Bitmap image, Rect window, Executor main, Consumer<Result> complete) {
+    void read(Bitmap image, Rect window, boolean allowOcrResult, Executor main, Consumer<Result> complete) {
+        long capturedAt = SystemClock.uptimeMillis();
         Rect region = new Rect(window);
         if (!region.intersect(0, 0, image.getWidth(), image.getHeight())) {
             image.recycle();
             complete.accept(null);
             return;
         }
-        for (ScreenPattern pattern : patterns.values()) {
-            if (pattern.window.equals(region) && pattern.marks.stream().allMatch(mark -> mark.matches(image))) {
+        SeatLogic.Box bounds = new SeatLogic.Box(region.left, region.top, region.right, region.bottom);
+        for (RosterRefresh.Pattern pattern : patterns.values()) {
+            RosterRefresh.Screen match = pattern.match(bounds, image::getPixel);
+            if (match != null) {
+                missedFrame = false;
                 image.recycle();
-                complete.accept(new Result(pattern.screen, false));
+                complete.accept(new Result(match, false));
                 return;
             }
         }
-        int header = Math.round(region.height() * .27f);
-        int footer = Math.round(region.height() * .90f);
+        // A transition animation can hide both tabs for a frame. Check again before running OCR.
+        if (!patterns.isEmpty() && !missedFrame) {
+            missedFrame = true;
+            image.recycle();
+            complete.accept(null);
+            return;
+        }
+        // 保留上半屏（0..58% 全宽）以同时覆盖列表页「默认分组」及首页「常用座位 / 去选座 / 明日预约 / 待签到」。
+        int header = Math.round(region.height() * .58f);
+        int footer = Math.round(region.height() * .86f);
         int gap = 16;
         Bitmap input;
         try {
@@ -86,7 +88,17 @@ final class VisualRosterReader implements AutoCloseable {
                 try {
                     result = task.isSuccessful()
                             ? identify(task.getResult(), region, image, header + gap, footerOffset) : null;
-                    if (result != null && result.screen() != null) savePattern(result.screen(), region, image);
+                    if (result != null && result.screen() != null) {
+                        RosterRefresh.Screen screen = result.screen();
+                        patterns.put(screen.active(), new RosterRefresh.Pattern(screen, bounds, image::getPixel));
+                        missedFrame = false;
+                        // 仅当 OCR 耗时过久且需要驱动点击时丢弃旧帧，下一帧由 1ms 模板匹配立刻接管。
+                        if (!allowOcrResult && SystemClock.uptimeMillis() - capturedAt >= FRESH_OCR_LIMIT_MS) {
+                            result = null;
+                        }
+                    }
+                } catch (RuntimeException invalidFrame) {
+                    result = null;
                 } finally {
                     input.recycle();
                     image.recycle();
@@ -116,10 +128,14 @@ final class VisualRosterReader implements AutoCloseable {
                 }
             }
         }
-        var screen = RosterRefresh.identify(labels, new SeatLogic.Box(0, 0, window.width(), window.height()),
+        RosterRefresh.Screen screen = RosterRefresh.identify(labels, new SeatLogic.Box(0, 0, window.width(), window.height()),
                 (x, y) -> image.getPixel(window.left + x, window.top + y));
-        return new Result(screen == null ? null : new RosterRefresh.Screen(screen.active(),
-                offset(screen.home(), window), offset(screen.rooms(), window), offset(screen.heading(), window)), false);
+        if (screen == null) return null;
+        List<SeatLogic.Box> tabs = new ArrayList<>();
+        for (SeatLogic.Box tab : screen.tabs()) tabs.add(offset(tab, window));
+        SeatLogic.Box heading = screen.heading() == null ? null : offset(screen.heading(), window);
+        SeatLogic.Box fullWindow = new SeatLogic.Box(window.left, window.top, window.right, window.bottom);
+        return new Result(new RosterRefresh.Screen(screen.active(), List.copyOf(tabs), heading, fullWindow), false);
     }
 
     private static void addLabel(List<RosterRefresh.Label> labels, String text, Rect box,
@@ -134,32 +150,6 @@ final class VisualRosterReader implements AutoCloseable {
     private static SeatLogic.Box offset(SeatLogic.Box box, Rect window) {
         return new SeatLogic.Box(box.left() + window.left, box.top() + window.top,
                 box.right() + window.left, box.bottom() + window.top);
-    }
-
-    private void savePattern(RosterRefresh.Screen screen, Rect window, Bitmap image) {
-        // A fresh frame must match the heading and the two tab icons before reusing their positions.
-        List<Mark> marks = new ArrayList<>();
-        for (SeatLogic.Box box : List.of(screen.heading(), screen.home(), screen.rooms())) {
-            boolean tab = !box.equals(screen.heading());
-            int top = tab ? box.top() - 2 * (box.bottom() - box.top()) : box.top();
-            Rect area = new Rect(box.left(), top, box.right(), box.bottom());
-            if (!area.intersect(window)) return;
-            marks.add(new Mark(area, sample(image, area)));
-        }
-        patterns.put(screen.active(), new ScreenPattern(new Rect(window), screen, List.copyOf(marks)));
-    }
-
-    private static int[] sample(Bitmap image, Rect bounds) {
-        int columns = 24, rows = 16;
-        int[] pixels = new int[columns * rows];
-        for (int row = 0; row < rows; row++) {
-            int y = bounds.top + row * bounds.height() / rows;
-            for (int column = 0; column < columns; column++) {
-                int x = bounds.left + column * bounds.width() / columns;
-                pixels[row * columns + column] = image.getPixel(x, y);
-            }
-        }
-        return pixels;
     }
 
     @Override public void close() {

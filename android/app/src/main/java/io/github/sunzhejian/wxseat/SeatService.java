@@ -42,6 +42,9 @@ public final class SeatService extends AccessibilityService {
     private static final long INSPECTION_LENGTH = 180_000;
     private static final long NAVIGATION_TIMEOUT = 5500;
     private static final long VISUAL_TIMEOUT = 12000;
+    private static final long AUTO_VISUAL_INTERVAL = 1000;
+    private static final long TAB_RETRY_DELAY = 1500;
+    private static final int MAX_TAB_RETRIES = 3;
     private static boolean connected;
     private static long inspectionUntil;
     private static String lastInspection;
@@ -125,6 +128,14 @@ public final class SeatService extends AccessibilityService {
         boolean activeReservation() {
             return labels.contains("待签到") || labels.contains("取消预定") || labels.contains("去签到")
                     || labels.contains("正在使用") || labels.contains("退座");
+        }
+
+        boolean traceintBrowser() {
+            String all = SeatLogic.controlLabel(text.toString()).toLowerCase(java.util.Locale.ROOT);
+            if (all.contains("webtraceintcom") || all.contains("traceintcom") || all.contains("我去图书馆")) {
+                return true;
+            }
+            return browserView && (labels.contains("选座") || labels.contains("首页") || !roomName().isEmpty());
         }
 
         List<RoomRoster.Room> rooms() {
@@ -240,6 +251,9 @@ public final class SeatService extends AccessibilityService {
     private VisualRosterReader visualReader;
     private VisibleRoster visibleRoster;
     private RosterRefresh.Tab expectedTab;
+    private int refreshRounds, tabTapRetries;
+    private boolean awaitingReturn;
+    private long nextRound, lastTabTapAt;
     private boolean visualPending;
     private long visualRevision, nextVisualCheck, visualDeadline;
     private long generation, lastScreenshot, lastRefresh, scanAfter, deadline, occupiedUntil;
@@ -255,8 +269,7 @@ public final class SeatService extends AccessibilityService {
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         CharSequence owner = event.getPackageName();
         if (owner != null && WECHAT.contentEquals(owner)
-                && (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                || event.getEventType() == AccessibilityEvent.TYPE_VIEW_SCROLLED)) visualRevision++;
+                && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) visualRevision++;
         if (phase == Phase.IDLE && windows != null) schedule(120);
     }
 
@@ -289,9 +302,10 @@ public final class SeatService extends AccessibilityService {
         boolean map = page != null && overlayProblem == null;
         listReady = page != null && !map && page.roomList();
         boolean inspecting = now < inspectionUntil;
+        boolean inTraceint = page != null && page.traceintBrowser();
         visualListReady = !map && !listReady && visibleRosterReady(page, now);
-        if (!map && !listReady && inspecting && phase == Phase.IDLE && canReadVisualRoster(page)) {
-            requestVisualRoster(page, now);
+        if (!map && !listReady && phase == Phase.IDLE && (inspecting || inTraceint) && canReadVisualRoster(page)) {
+            requestVisualRoster(page, now, inspecting ? SCREENSHOT_INTERVAL : AUTO_VISUAL_INTERVAL);
         }
         if (inspecting && page != null) {
             lastInspection = map ? "已读到微信座位图，可以在页面上开始选座。"
@@ -301,7 +315,7 @@ public final class SeatService extends AccessibilityService {
         }
         boolean selecting = phase == Phase.PRESELECT && page != null
                 && page.windowId == selectedWindow && page.control("确认选座") != null;
-        showOverlay(map || listReady || visualListReady || selecting
+        showOverlay(map || listReady || visualListReady || selecting || (inTraceint && page != null)
                 || ((inspecting || waitingForRooms() || phase == Phase.REFRESH) && page != null));
         if (phase != Phase.IDLE) {
             if (page == null) {
@@ -342,33 +356,61 @@ public final class SeatService extends AccessibilityService {
             finish("无法核对首页或选座列表，已停止刷新。");
             return;
         }
-        if (page.labels.contains("加载中") || (expectedTab == RosterRefresh.Tab.ROOMS
-                && lastListRefresh != 0 && now - lastListRefresh < interval)) return;
+        if (page.labels.contains("加载中") || (!awaitingReturn && expectedTab == RosterRefresh.Tab.ROOMS
+                && now < nextRound)) return;
         if (page.roomList()) {
             switchRosterTab(page, RosterRefresh.Tab.ROOMS, page.tab("首页").bounds, now);
         } else if (page.home()) {
             switchRosterTab(page, RosterRefresh.Tab.HOME, page.tab("选座").bounds, now);
         } else {
-            requestVisualRoster(page, now);
+            requestVisualRoster(page, now, SCREENSHOT_INTERVAL);
         }
     }
 
     private void switchRosterTab(Page page, RosterRefresh.Tab active, Rect target, long now) {
-        if (active != expectedTab) return;
+        if (active != expectedTab) {
+            // 微信 WebView 偶发忽略底部标签点击：停留在原标签超过 1.5 秒后自动微调重试，避免死等超时。
+            if (lastTabTapAt > 0 && now - lastTabTapAt >= TAB_RETRY_DELAY && tabTapRetries < MAX_TAB_RETRIES) {
+                tabTapRetries++;
+                int nudgeY = tabTapRetries == 1 ? -dp(4) : tabTapRetries == 2 ? dp(4) : -dp(8);
+                Rect adjusted = new Rect(target.left, target.top + nudgeY, target.right, target.bottom + nudgeY);
+                if (tap(page, adjusted) || tap(page, target)) {
+                    lastTabTapAt = now;
+                    visualDeadline = Math.max(visualDeadline, now + VISUAL_TIMEOUT);
+                }
+            }
+            return;
+        }
+        tabTapRetries = 0;
+        if (active == RosterRefresh.Tab.ROOMS && awaitingReturn) {
+            awaitingReturn = false;
+            refreshRounds++;
+            nextRound = Math.max(nextRound, now + 180);
+            visualDeadline = nextRound + VISUAL_TIMEOUT;
+            updateOverlay();
+            return;
+        }
         if (!tap(page, target)) {
             finish("底部标签不可点击，已停止刷新。");
             return;
         }
-        if (active == RosterRefresh.Tab.HOME) lastListRefresh = now;
-        expectedTab = active == RosterRefresh.Tab.HOME ? RosterRefresh.Tab.ROOMS : RosterRefresh.Tab.HOME;
-        visualDeadline = now + interval + VISUAL_TIMEOUT;
+        lastTabTapAt = now;
+        if (active == RosterRefresh.Tab.ROOMS) {
+            nextRound = now + interval;
+            expectedTab = RosterRefresh.Tab.HOME;
+        } else {
+            awaitingReturn = true;
+            expectedTab = RosterRefresh.Tab.ROOMS;
+        }
+        visualDeadline = now + VISUAL_TIMEOUT;
     }
 
-    private void requestVisualRoster(Page page, long now) {
+    private void requestVisualRoster(Page page, long now, long minInterval) {
         if (visualPending || now < nextVisualCheck) return;
         visualPending = true;
-        nextVisualCheck = now + 500;
+        nextVisualCheck = now + minInterval;
         long session = generation, revision = visualRevision;
+        boolean idleProbe = phase == Phase.IDLE;
         takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
             @Override public void onSuccess(ScreenshotResult result) {
                 try (HardwareBuffer buffer = result.getHardwareBuffer()) {
@@ -382,7 +424,7 @@ public final class SeatService extends AccessibilityService {
                         visualPending = false;
                         return;
                     }
-                    visualReader.read(image, page.bounds, getMainExecutor(), match -> {
+                    visualReader.read(image, page.bounds, idleProbe, getMainExecutor(), match -> {
                         visualPending = false;
                         if (session == generation && revision == visualRevision && connected) {
                             handleVisualRoster(page, match);
@@ -412,10 +454,19 @@ public final class SeatService extends AccessibilityService {
         }
         RosterRefresh.Screen screen = match == null ? null : match.screen();
         long now = SystemClock.uptimeMillis();
-        visibleRoster = screen != null && screen.active() == RosterRefresh.Tab.ROOMS
-                ? new VisibleRoster(page.windowId, now) : null;
+        if (screen != null && screen.active() == RosterRefresh.Tab.ROOMS) {
+            visibleRoster = new VisibleRoster(page.windowId, now);
+        } else if (screen != null || phase != Phase.IDLE) {
+            visibleRoster = null;
+        }
+        if (phase == Phase.IDLE) {
+            visualListReady = !page.map() && !page.roomList() && visibleRosterReady(page, now);
+            updateOverlay();
+            return;
+        }
         if (screen == null || phase != Phase.REFRESH || page.windowId != selectedWindow) return;
-        SeatLogic.Box box = screen.active() == RosterRefresh.Tab.ROOMS ? screen.home() : screen.rooms();
+        if (page.labels.contains("加载中") || now >= visualDeadline) return;
+        SeatLogic.Box box = screen.tapTarget();
         switchRosterTab(page, screen.active(), new Rect(box.left(), box.top(), box.right(), box.bottom()), now);
     }
 
@@ -796,7 +847,7 @@ public final class SeatService extends AccessibilityService {
         Path path = new Path();
         path.moveTo(target.centerX(), target.centerY());
         return dispatchGesture(new GestureDescription.Builder()
-                .addStroke(new GestureDescription.StrokeDescription(path, 0, 35)).build(), null, null);
+                .addStroke(new GestureDescription.StrokeDescription(path, 0, 55)).build(), null, null);
     }
 
     private boolean obscured(Rect box) {
@@ -901,6 +952,9 @@ public final class SeatService extends AccessibilityService {
                 beginInspection();
                 nextVisualCheck = 0;
                 lastInspection = "请打开微信自习室列表，等待识别底部首页和选座。";
+                handler.removeCallbacks(tick);
+                scheduled = false;
+                schedule(0);
             }
             return;
         }
@@ -921,7 +975,11 @@ public final class SeatService extends AccessibilityService {
         generation++;
         if (refresh) {
             selectedWindow = page.windowId;
-            nextVisualCheck = 0;
+            refreshRounds = 0;
+            tabTapRetries = 0;
+            lastTabTapAt = 0;
+            awaitingReturn = false;
+            nextRound = nextVisualCheck = 0;
             expectedTab = RosterRefresh.Tab.ROOMS;
             visualDeadline = SystemClock.uptimeMillis() + VISUAL_TIMEOUT;
             phase = Phase.REFRESH;
@@ -1002,7 +1060,7 @@ public final class SeatService extends AccessibilityService {
                 case ROOMS, TO_HOME, TO_ROOMS -> "列表等座 · 停止";
                 case TO_ROOM -> "进入自习室 · 停止";
                 case RESULT -> "核对结果 · 停止";
-                case REFRESH -> "刷新中 · 停止";
+                case REFRESH -> "已刷 " + refreshRounds + " 轮 · 停止";
                 default -> "等待中 · 停止";
             };
             if (!caption.contentEquals(overlayAction.getText())) overlayAction.setText(caption);
