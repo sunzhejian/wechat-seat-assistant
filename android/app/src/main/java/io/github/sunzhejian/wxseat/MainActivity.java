@@ -29,6 +29,7 @@ public final class MainActivity extends Activity {
     static final String AUTO = "auto_confirm";
     static final String INTERVAL = "refresh_ms";
     static final String PAN = "pan_map";
+    static final String PAN_SPEED = "pan_speed";
     private static final int[] INTERVALS = {1000, 2000, 3000, 5000, 10000};
     private TextView status;
     private TextView inspection;
@@ -101,6 +102,11 @@ public final class MainActivity extends Activity {
                 index -> preferences.edit().putInt(INTERVAL, INTERVALS[index]).apply());
         toggle(booking, "当前屏没有空位时下翻", preferences.getBoolean(PAN, true),
                 on -> preferences.edit().putBoolean(PAN, on).apply());
+        String[] panLabels = SeatLogic.panLabels();
+        int storedSpeed = preferences.getInt(PAN_SPEED, 0);
+        if (storedSpeed < 0 || storedSpeed >= panLabels.length) storedSpeed = 0;
+        choice(booking, "翻屏速度", panLabels, storedSpeed,
+                index -> preferences.edit().putInt(PAN_SPEED, index).apply());
         toggle(booking, "找到空位后自动确认", preferences.getBoolean(AUTO, false),
                 on -> preferences.edit().putBoolean(AUTO, on).apply());
         add(booking, text("关闭自动确认时只预选。开启前请确认能按时到馆签到。", 14), 2);

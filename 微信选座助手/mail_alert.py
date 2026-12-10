@@ -78,13 +78,35 @@ class MailConfig:
             raise ValueError("无法解密旧授权码，请在当前 Windows 账户下重新保存。") from None
 
 
-def success_message(room, seat):
+def success_message(room, seat, deadline="", floor=""):
     timestamp = datetime.now(CHINA_TIME).strftime("%Y-%m-%d %H:%M:%S")
     place = room or "请查看微信选座页"
+    if floor and floor not in place:
+        place_detail = f"{place}（{floor}）"
+    else:
+        place_detail = place
+    lines = [
+        "预约成功。",
+        "",
+        f"自习室：{place_detail}",
+        f"座号：{seat} 号",
+    ]
+    if deadline:
+        lines.append(f"签到截止：{deadline}")
+    lines.append(f"提醒时间：{timestamp}（北京时间）")
+    lines.append("")
+    lines.append("请以微信选座页展示的签到截止时间为准，按时到馆签到。")
     return (
         f"图书馆座位预约成功 · {place} {seat} 号",
-        f"预约成功。\n\n自习室：{place}\n座号：{seat} 号\n提醒时间：{timestamp}（北京时间）\n\n"
-        "请以微信选座页展示的签到截止时间为准，按时到馆签到。",
+        "\n".join(lines),
+    )
+
+
+def alert_message(title, detail):
+    timestamp = datetime.now(CHINA_TIME).strftime("%Y-%m-%d %H:%M:%S")
+    return (
+        f"图书馆选座助手提醒 · {title}",
+        f"{title}\n\n详情：{detail}\n时间：{timestamp}（北京时间）",
     )
 
 

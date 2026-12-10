@@ -6,9 +6,10 @@
 
 ## Windows
 
-解压后打开 `WechatSeatAssistant.exe`。在电脑微信的自习室列表按 **F8**，助手会检查当前可见房间的余位。没有余位时，会回到首页再进入「选座」刷新列表。列表模式默认每秒开始一轮，可以在助手里调整间隔。发现余位后会立即进入对应座位图，先检查首屏；没有空位时自动拖动座位图，检查下方座位。查过仍没有找到空位时，会返回列表继续等座。
+解压后打开 `WechatSeatAssistant.exe`（源码运行可双击 `微信选座助手/启动助手.cmd`）。助手提供两个标签页：
 
-也可以在具体自习室的座位图按 **F8**，只等该房间。助手默认只预选，可以勾选自动确认。在座位图的「手动」模式下，等待期间再按 **F8** 可刷新一次。整个过程保持微信在前台，按 **F10** 停止。
+- **微信前台辅助（F8/F10）**：在电脑微信的自习室列表按 **F8**，助手会检查当前可见房间的余位。没有余位时，会回到首页再进入「选座」刷新列表。列表模式默认每秒开始一轮，可以在助手里调整间隔。发现余位后会立即进入对应座位图，先检查首屏；没有空位时自动拖动座位图，检查下方座位。查过仍没有找到空位时，会返回列表继续等座。也可以在具体自习室的座位图按 **F8**，只等该房间。默认「稳健防漏」翻屏速度采用低步幅缓出拖动 + 抬起前停顿消惯性 + 坐标稳定校验，避免惯性猛滑跳过中间排座位，也可按需切换「标准 / 快速」。助手默认只预选，可以勾选自动确认。在座位图的「手动」模式下，等待期间再按 **F8** 可刷新一次。整个过程保持微信在前台，按 **F10** 停止。
+- **协议后台抢座（IGoLibrary 融合）**：支持通过「我去图书馆」微信 OAuth 授权链接或有效 `Cookie` 登录（会话采用 Windows DPAPI 加密保存在本机），后台直接轮询全馆或指定场馆的 GraphQL 接口并结合精确设施图排序，无需微信保持前台。若学校仅通过自有公众号绑定而未开放通用「我去图书馆」公众号绑定，请使用微信前台模式或抓包得到的含 `Authorization` 的 Cookie。
 
 ### QQ 邮箱提醒（Windows 和 Android）
 
@@ -22,7 +23,7 @@
 
 - **等多个房间**。在自习室列表点「开始等空位」。助手通过底部「首页 → 选座」刷新列表，检查当前可见的房间。有余位时进入座位图，若空位已被选走，会返回列表继续找。
 - **只等一个房间**。进入该房间的当日座位图，点「开始选座」。助手点击图上的「刷新」检查余位。刷新间隔默认 1 秒，可在助手内调整，实际用时受页面加载和识别速度影响。
-- **查找下方座位**。默认开启「当前屏没有空位时下翻」。这是在座位图内翻找，等多个房间时请先把目标房间放在列表可见范围内。
+- **查找下方座位**。默认开启「当前屏没有空位时下翻」，并提供「翻屏速度」（稳健防漏 / 标准 / 快速）。默认稳健防漏档采用两段式持续手势在抬起前短暂定住以消除 WebView 惯性猛滑，并在画面停稳后再截屏识别，减少跳过中间座位。这是在座位图内翻找，等多个房间时请先把目标房间放在列表可见范围内。
 
 点「停止」或切离微信可结束等待。若没有悬浮按钮，在助手中点「检测选座页」，再切回微信打开自习室列表或座位图。检查结果会显示在微信顶部，也可回到助手查看。识别依赖微信提供的无障碍控件和系统截屏权限。
 
@@ -54,7 +55,7 @@ Windows 使用 Python 3.13 x64。在仓库根目录运行：
 python -m pip install -r requirements-windows.txt
 python "微信选座助手/选座助手.pyw"
 python -m pip install PyInstaller==6.16.0
-python -m PyInstaller --onefile --windowed --name WechatSeatAssistant --hidden-import tkinter --hidden-import tkinter.ttk --hidden-import _tkinter --collect-submodules uiautomation --hidden-import comtypes.gen.UIAutomationClient "微信选座助手/选座助手.pyw"
+python -m PyInstaller --onefile --windowed --name WechatSeatAssistant --paths "微信选座助手" --add-data "微信选座助手/assets/auth_qrcode.png;assets" --hidden-import tkinter --hidden-import tkinter.ttk --hidden-import _tkinter --collect-submodules uiautomation --hidden-import comtypes.gen.UIAutomationClient "微信选座助手/选座助手.pyw"
 ```
 
 打包前可运行 `python -m tkinter` 确认 Tk 可用。如果 Python 的 Tcl/Tk 位于自定义路径，设置 `TCL_LIBRARY` 和 `TK_LIBRARY` 指向相应的库目录后再打包。

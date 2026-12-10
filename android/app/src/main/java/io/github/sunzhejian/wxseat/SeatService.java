@@ -184,14 +184,18 @@ public final class SeatService extends AccessibilityService {
                     && (legend == null || marker.bounds.bottom <= legend.bounds.bottom);
         }
 
-        int viewport() {
-            int hash = 1;
+        Map<String, SeatLogic.Box> seatBoxes() {
+            Element legend = legend();
+            Element confirm = control("确认选座");
+            if (legend == null || confirm == null) return Map.of();
+            int top = legend.bounds.bottom, bottom = confirm.bounds.top;
+            Map<String, SeatLogic.Box> map = new LinkedHashMap<>();
             for (Element element : elements) {
-                if (!SeatLogic.NUMBER.matcher(element.name).matches()) continue;
-                hash = 31 * hash + element.name.hashCode();
-                hash = 31 * hash + element.bounds.hashCode();
+                if (!seatWithin(element, top, bottom)) continue;
+                Rect b = element.bounds;
+                map.putIfAbsent(element.name, new SeatLogic.Box(b.left, b.top, b.right, b.bottom));
             }
-            return hash;
+            return map;
         }
 
         boolean success(String seat) {
@@ -216,9 +220,10 @@ public final class SeatService extends AccessibilityService {
     private boolean scheduled, screenshotPending, autoConfirm;
     private boolean quietSeats;
     private boolean listReady;
-    private boolean fromList, panEnabled, lookDown, refreshNeeded;
-    private Integer viewportBeforePan;
-    private int moves;
+    private boolean fromList, panEnabled, lookDown, refreshNeeded, waitingSettle, flippedThisPass;
+    private Map<String, SeatLogic.Box> seatsBeforePan;
+    private Map<String, SeatLogic.Box> settleSnapshot;
+    private int moves, settleChecks, panSpeed;
     private long mapUnreadyUntil;
     private long lastListRefresh;
     private String enteringRoom = "";
@@ -353,7 +358,11 @@ public final class SeatService extends AccessibilityService {
         visionLayout = List.of();
         vision = null;
         moves = 0;
-        viewportBeforePan = null;
+        settleChecks = 0;
+        waitingSettle = false;
+        flippedThisPass = false;
+        seatsBeforePan = null;
+        settleSnapshot = null;
         lookDown = true;
         // 由列表刚进入时，先检查首屏。用户直接启动的座位图可能已过时。
         refreshNeeded = !fromList;
@@ -407,12 +416,35 @@ public final class SeatService extends AccessibilityService {
             }
             lastRefresh = now;
             refreshNeeded = false;
-            scanAfter = now + 140;
+            seatsBeforePan = null;
+            settleSnapshot = null;
+            waitingSettle = false;
+            flippedThisPass = false;
+            moves = 0;
+            settleChecks = 0;
+            scanAfter = now + 240;
             return;
+        }
+        if (waitingSettle) {
+            Map<String, SeatLogic.Box> currentSeats = page.seatBoxes();
+            if (settleSnapshot == null) {
+                settleSnapshot = currentSeats;
+                scanAfter = now + 110;
+                return;
+            }
+            if (!SeatLogic.viewSettled(settleSnapshot, currentSeats, dp(2)) && settleChecks < 4) {
+                settleSnapshot = currentSeats;
+                settleChecks++;
+                scanAfter = now + 110;
+                return;
+            }
+            waitingSettle = false;
+            settleSnapshot = null;
+            settleChecks = 0;
         }
         rejected.entrySet().removeIf(entry -> entry.getValue() <= now);
         if (now - lastScreenshot >= SCREENSHOT_INTERVAL) {
-            scan(page.viewport());
+            scan(page.seatBoxes());
         }
     }
 
@@ -440,7 +472,7 @@ public final class SeatService extends AccessibilityService {
         }
     }
 
-    private void scan(int viewport) {
+    private void scan(Map<String, SeatLogic.Box> beforeBoxes) {
         long session = generation;
         long scanRefresh = lastRefresh;
         screenshotPending = true;
@@ -451,7 +483,8 @@ public final class SeatService extends AccessibilityService {
                     if (session != generation || phase != Phase.SCAN || scanRefresh != lastRefresh) return;
                     screenshotPending = false;
                     Page page = readPage();
-                    if (page == null || page.windowId != selectedWindow || !page.map() || page.viewport() != viewport
+                    if (page == null || page.windowId != selectedWindow || !page.map()
+                            || !SeatLogic.viewSettled(beforeBoxes, page.seatBoxes(), dp(3))
                             || page.labels.contains("加载中")
                             || SeatLogic.feedback(page.text.toString(), false) != SeatLogic.Feedback.WAIT) return;
                     Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
@@ -529,7 +562,9 @@ public final class SeatService extends AccessibilityService {
                 selectedSeat = seat;
                 deadline = SystemClock.uptimeMillis() + SELECTION_TIMEOUT;
                 phase = Phase.PRESELECT;
-                viewportBeforePan = null;
+                seatsBeforePan = null;
+                waitingSettle = false;
+                settleSnapshot = null;
                 return;
             }
         }
@@ -542,17 +577,33 @@ public final class SeatService extends AccessibilityService {
             refreshNeeded = true;
             return;
         }
-        int view = page.viewport();
-        boolean reachedEdge = viewportBeforePan != null && viewportBeforePan == view;
-        if (panEnabled && !reachedEdge && moves < 24 && pan(page)) {
-            viewportBeforePan = view;
+        Map<String, SeatLogic.Box> currentSeats = page.seatBoxes();
+        boolean reachedEdge = seatsBeforePan != null && !SeatLogic.viewMoved(seatsBeforePan, currentSeats, dp(10));
+        if (reachedEdge && moves == 1 && !flippedThisPass && panEnabled) {
+            // 起手即顶在边缘时，立即转向扫完另一侧和中间排，不必等下轮刷新。
+            lookDown = !lookDown;
+            flippedThisPass = true;
+            seatsBeforePan = null;
+            moves = 0;
+            reachedEdge = false;
+        }
+        SeatLogic.PanProfile profile = SeatLogic.panProfile(panSpeed);
+        if (panEnabled && !reachedEdge && moves < 30 && pan(page, profile, currentSeats)) {
+            seatsBeforePan = currentSeats;
             moves++;
-            scanAfter = now + 400;
+            waitingSettle = true;
+            settleSnapshot = null;
+            settleChecks = 0;
+            scanAfter = now + profile.dragMs() + profile.holdMs() + profile.settleMs();
             return;
         }
 
-        viewportBeforePan = null;
+        seatsBeforePan = null;
+        settleSnapshot = null;
+        waitingSettle = false;
+        flippedThisPass = false;
         moves = 0;
+        settleChecks = 0;
         lookDown = !lookDown;
         if (fromList) {
             Element back = page.control("返回");
@@ -567,22 +618,45 @@ public final class SeatService extends AccessibilityService {
         }
     }
 
-    private boolean pan(Page page) {
+    private boolean pan(Page page, SeatLogic.PanProfile profile, Map<String, SeatLogic.Box> currentSeats) {
         int top = page.legend().bounds.bottom;
         int bottom = page.control("确认选座").bounds.top;
-        if (bottom - top < dp(120)) return false;
+        int span = bottom - top;
+        if (span < dp(120)) return false;
         Rect screen = activeBounds(page);
         if (screen == null) return false;
-        int x = screen.left + screen.width() * 2 / 3;
-        int upper = top + (bottom - top) / 5;
-        int lower = bottom - (bottom - top) / 5;
+        int upper = top + Math.round(span * profile.upperRatio());
+        int lower = top + Math.round(span * profile.lowerRatio());
+        int startY = lookDown ? lower : upper;
+        int endY = lookDown ? upper : lower;
+        int x = SeatLogic.chooseDragX(screen.left, screen.right, startY, currentSeats.values(), dp(4));
         if (!screen.contains(x, upper) || !screen.contains(x, lower)
-                || obscured(new Rect(x - 1, upper, x + 1, lower))) return false;
-        Path path = new Path();
-        path.moveTo(x, lookDown ? lower : upper);
-        path.lineTo(x, lookDown ? upper : lower);
-        return dispatchGesture(new GestureDescription.Builder()
-                .addStroke(new GestureDescription.StrokeDescription(path, 0, 190)).build(), null, null);
+                || obscured(new Rect(x - 1, upper, x + 1, lower))) {
+            x = screen.left + screen.width() * 2 / 3;
+            if (!screen.contains(x, upper) || !screen.contains(x, lower)
+                    || obscured(new Rect(x - 1, upper, x + 1, lower))) return false;
+        }
+        Path dragPath = new Path();
+        dragPath.moveTo(x, startY);
+        for (int y : SeatLogic.panTrajectory(startY, endY, 12)) {
+            dragPath.lineTo(x, y);
+        }
+        GestureDescription.StrokeDescription dragStroke = new GestureDescription.StrokeDescription(
+                dragPath, 0, profile.dragMs(), true);
+        int finalX = x;
+        long session = generation;
+        return dispatchGesture(new GestureDescription.Builder().addStroke(dragStroke).build(),
+                new GestureResultCallback() {
+                    @Override public void onCompleted(GestureDescription gestureDescription) {
+                        Path holdPath = new Path();
+                        holdPath.moveTo(finalX, endY);
+                        holdPath.lineTo(finalX, endY);
+                        long holdDuration = session == generation && phase == Phase.SCAN ? profile.holdMs() : 10L;
+                        GestureDescription.StrokeDescription holdStroke =
+                                dragStroke.continueStroke(holdPath, 0, holdDuration, false);
+                        dispatchGesture(new GestureDescription.Builder().addStroke(holdStroke).build(), null, null);
+                    }
+                }, handler);
     }
 
     private Rect activeBounds(Page page) {
@@ -706,6 +780,7 @@ public final class SeatService extends AccessibilityService {
         interval = Math.max(1000, preferences.getInt(MainActivity.INTERVAL, 1000));
         autoConfirm = preferences.getBoolean(MainActivity.AUTO, false);
         panEnabled = preferences.getBoolean(MainActivity.PAN, true);
+        panSpeed = preferences.getInt(MainActivity.PAN_SPEED, 0);
         quietSeats = preferences.getBoolean(SeatPreference.ENABLED, true);
         for (SeatPreference.Side side : SeatPreference.Side.values()) {
             doors.put(side, preferences.getInt(side.key(), 0));

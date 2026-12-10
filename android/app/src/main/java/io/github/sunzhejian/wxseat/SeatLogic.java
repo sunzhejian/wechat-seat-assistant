@@ -1,7 +1,10 @@
 package io.github.sunzhejian.wxseat;
 
-import java.util.regex.Pattern;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Map;
 import java.util.function.IntBinaryOperator;
+import java.util.regex.Pattern;
 
 final class SeatLogic {
     static final Pattern NUMBER = Pattern.compile("[0-9]{1,5}");
@@ -16,6 +19,87 @@ final class SeatLogic {
             + "|(?:已被他人|已被别人|被人)(?:预约|预订|预定|占用|抢占|选走)");
 
     enum Feedback { WAIT, SUCCESS, TAKEN, PAUSE }
+
+    record Box(int left, int top, int right, int bottom) {}
+
+    record PanProfile(String label, float upperRatio, float lowerRatio, long dragMs, long holdMs, long settleMs) {}
+
+    private static final PanProfile[] PAN_PROFILES = {
+            // 步幅 38%（>55% 重叠）+ 末段停顿 110ms 消除 WebView 惯性猛滑，避免跳过中间座位。
+            new PanProfile("稳健防漏（推荐）", 0.31f, 0.69f, 320L, 110L, 280L),
+            new PanProfile("标准", 0.28f, 0.72f, 270L, 90L, 240L),
+            new PanProfile("快速", 0.25f, 0.75f, 220L, 70L, 200L),
+    };
+
+    static PanProfile panProfile(int index) {
+        return index >= 0 && index < PAN_PROFILES.length ? PAN_PROFILES[index] : PAN_PROFILES[0];
+    }
+
+    static String[] panLabels() {
+        String[] labels = new String[PAN_PROFILES.length];
+        for (int i = 0; i < PAN_PROFILES.length; i++) {
+            labels[i] = PAN_PROFILES[i].label();
+        }
+        return labels;
+    }
+
+    static int[] panTrajectory(int startY, int endY, int segments) {
+        int count = Math.max(1, segments);
+        int[] ys = new int[count];
+        for (int i = 1; i <= count; i++) {
+            double t = (double) i / count;
+            double eased = 1.0 - (1.0 - t) * (1.0 - t);
+            ys[i - 1] = (int) Math.round(startY + (endY - startY) * eased);
+        }
+        ys[count - 1] = endY;
+        return ys;
+    }
+
+    static int chooseDragX(int screenLeft, int screenRight, int startY, Collection<Box> seats, int margin) {
+        int width = screenRight - screenLeft;
+        float[] ratios = {0.68f, 0.50f, 0.32f, 0.82f, 0.18f};
+        for (float ratio : ratios) {
+            int x = screenLeft + Math.round(width * ratio);
+            boolean hit = false;
+            for (Box seat : seats) {
+                if (x >= seat.left - margin && x <= seat.right + margin
+                        && startY >= seat.top - margin && startY <= seat.bottom + margin) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) return x;
+        }
+        return screenLeft + Math.round(width * ratios[0]);
+    }
+
+    static boolean viewSettled(Map<String, Box> prev, Map<String, Box> curr, int maxDrift) {
+        if (prev == null || curr == null || prev.size() != curr.size() || !prev.keySet().equals(curr.keySet())) {
+            return false;
+        }
+        for (Map.Entry<String, Box> entry : prev.entrySet()) {
+            Box a = entry.getValue();
+            Box b = curr.get(entry.getKey());
+            if (b == null || Math.abs(a.left - b.left) > maxDrift || Math.abs(a.top - b.top) > maxDrift) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean viewMoved(Map<String, Box> before, Map<String, Box> after, int minShift) {
+        if (before == null || after == null) return true;
+        if (!before.keySet().equals(after.keySet())) return true;
+        if (before.isEmpty()) return false;
+        int[] shifts = new int[before.size()];
+        int i = 0;
+        for (Map.Entry<String, Box> entry : before.entrySet()) {
+            Box b = after.get(entry.getKey());
+            shifts[i++] = b == null ? minShift : Math.abs(b.top - entry.getValue().top);
+        }
+        Arrays.sort(shifts);
+        return shifts[shifts.length / 2] >= minShift;
+    }
 
     static String controlLabel(String value) {
         return DECORATION.matcher(value).replaceAll("");
