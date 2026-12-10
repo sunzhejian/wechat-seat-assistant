@@ -92,7 +92,7 @@ public final class MainActivity extends Activity {
         add(access, mapStatus, 4);
 
         LinearLayout booking = section(panel, "当日选座");
-        add(booking, text("在微信的自习室列表点「开始等空位」，或进入指定房间点「开始选座」。", 14), 6);
+        add(booking, text("在微信自习室列表点「刷新列表」或「开始等空位」，在座位图点「开始选座」。若没有悬浮按钮，先点「检测选座页」。", 14), 6);
         int stored = preferences.getInt(INTERVAL, 1000);
         int selected = 0;
         for (int i = 0; i < INTERVALS.length; i++) {
