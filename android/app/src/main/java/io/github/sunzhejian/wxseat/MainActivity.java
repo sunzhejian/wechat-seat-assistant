@@ -5,11 +5,15 @@ import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -30,8 +34,36 @@ public final class MainActivity extends Activity {
     static final String INTERVAL = "refresh_ms";
     static final String PAN = "pan_map";
     static final String PAN_SPEED = "pan_speed";
+    static final String KEEP_AWAKE = "keep_awake";
+    static final String ALERT_SOUND = "alert_sound";
+
     private static final int[] INTERVALS = {1000, 2000, 3000, 5000, 10000};
+    private static final int BG_PAGE = Color.rgb(241, 246, 244);
+    private static final int BG_CARD = Color.WHITE;
+    private static final int BG_INSET = Color.rgb(245, 249, 247);
+    private static final int BORDER_CARD = Color.rgb(223, 234, 229);
+    private static final int BORDER_INSET = Color.rgb(220, 232, 227);
+    private static final int DIVIDER = Color.rgb(234, 241, 238);
+    private static final int BRAND_PRIMARY = Color.rgb(20, 108, 96);
+    private static final int BRAND_SOFT = Color.rgb(228, 242, 238);
+    private static final int BRAND_SOFT_BORDER = Color.rgb(200, 226, 218);
+    private static final int TEXT_PRIMARY = Color.rgb(19, 46, 42);
+    private static final int TEXT_MUTED = Color.rgb(86, 112, 107);
+    private static final int OK_BG = Color.rgb(227, 246, 238);
+    private static final int OK_BORDER = Color.rgb(189, 232, 214);
+    private static final int OK_TEXT = Color.rgb(15, 110, 79);
+    private static final int WARN_BG = Color.rgb(254, 243, 199);
+    private static final int WARN_BORDER = Color.rgb(253, 230, 138);
+    private static final int WARN_TEXT = Color.rgb(146, 64, 14);
+    private static final int ERR_BG = Color.rgb(254, 244, 236);
+    private static final int ERR_BORDER = Color.rgb(247, 215, 190);
+    private static final int ERR_TEXT = Color.rgb(154, 74, 18);
+
     private TextView status;
+    private TextView statusBadge;
+    private Button accessibilityButton;
+    private Button inspectButton;
+    private LinearLayout statusBox;
     private TextView inspection;
     private TextView mapStatus;
     private TextView mailStatus;
@@ -46,53 +78,103 @@ public final class MainActivity extends Activity {
         super.onCreate(saved);
         updates = AppUpdates.get(this);
         SharedPreferences preferences = getSharedPreferences(PREFS, MODE_PRIVATE);
+
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.rgb(244, 248, 246));
+        scroll.setBackgroundColor(BG_PAGE);
         scroll.setFitsSystemWindows(true);
+        scroll.setClipToPadding(false);
+
         LinearLayout panel = new LinearLayout(this);
-        panel.setPadding(dp(16), dp(20), dp(16), dp(28));
+        panel.setPadding(dp(16), dp(14), dp(16), dp(28));
         panel.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(panel);
         setContentView(scroll);
 
-        TextView title = text("微信选座助手", 26);
+        // 顶部概览卡片：标题、版本徽章、实时运行状态与更新入口
+        LinearLayout hero = card(panel, 0);
+        LinearLayout titleRow = row();
+        LinearLayout titleGroup = new LinearLayout(this);
+        titleGroup.setOrientation(LinearLayout.HORIZONTAL);
+        titleGroup.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text("微信选座助手", 22);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        add(panel, title, 0);
-        LinearLayout version = row();
-        TextView number = text("Android  v" + updates.version(), 14);
-        version.addView(number, weighted(1));
-        checkUpdates = action("检查更新", view -> updates.check(true));
-        version.addView(checkUpdates);
-        add(panel, version, 2);
-        updateStatus = text("", 14);
-        add(panel, updateStatus, 0);
-        install = action("安装更新", view -> updates.install(this));
-        add(panel, install, 4);
+        titleGroup.addView(title);
 
+        TextView versionBadge = pill("v" + updates.version(), BRAND_SOFT, BRAND_SOFT_BORDER, BRAND_PRIMARY);
+        LinearLayout.LayoutParams verParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        verParams.leftMargin = dp(8);
+        titleGroup.addView(versionBadge, verParams);
+        titleRow.addView(titleGroup, weighted(1));
+
+        checkUpdates = compactButton("检查更新", view -> updates.check(true));
+        titleRow.addView(checkUpdates);
+        add(hero, titleRow, 0);
+
+        LinearLayout statusRow = row();
+        statusBadge = pill("● 无障碍未开启", WARN_BG, WARN_BORDER, WARN_TEXT);
+        statusRow.addView(statusBadge);
+        TextView tagline = mutedText("本地识别 · 仅操作已开启功能", 12.5f);
+        LinearLayout.LayoutParams tagParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tagParams.leftMargin = dp(10);
+        statusRow.addView(tagline, tagParams);
+        add(hero, statusRow, 10);
+
+        updateStatus = text("", 13.5f);
+        updateStatus.setPadding(dp(12), dp(9), dp(12), dp(9));
+        updateStatus.setBackground(roundedBox(BG_INSET, BORDER_INSET, 12));
+        add(hero, updateStatus, 10);
+
+        install = action("安装更新", true, view -> updates.install(this));
+        add(hero, install, 10);
+
+        // 微信连接与状态卡片
         LinearLayout access = section(panel, "微信连接");
-        status = text("", 15);
+        status = mutedText("", 14);
         add(access, status, 6);
+
         LinearLayout actions = row();
-        actions.addView(action("无障碍设置", view -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))), weighted(1));
-        actions.addView(action("检测选座页", view -> {
+        accessibilityButton = action("无障碍设置", true,
+                view -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        LinearLayout.LayoutParams leftBtn = weighted(1);
+        leftBtn.rightMargin = dp(5);
+        actions.addView(accessibilityButton, leftBtn);
+
+        inspectButton = action("检测选座页", false, view -> {
             if (SeatService.connected()) {
                 SeatService.beginInspection();
-                showText(inspection, "请切回微信，在自习室列表或座位图顶部查看状态。");
+                showText(inspection, "请切回微信，在自习室列表或座位图顶部查看悬浮胶囊。");
             } else {
                 refreshStatus();
-                showText(inspection, "服务尚未启动。启用无障碍后再检测。");
+                showText(inspection, "服务尚未启动，请先在无障碍设置中启用「微信选座助手」。");
             }
-        }), weighted(1));
-        add(access, actions, 8);
-        inspection = text("", 14);
-        add(access, inspection, 4);
-        lastResult = text("", 15);
-        add(access, lastResult, 6);
-        mapStatus = text("", 14);
-        add(access, mapStatus, 4);
+            refreshStatusBoxVisibility();
+        });
+        LinearLayout.LayoutParams rightBtn = weighted(1);
+        rightBtn.leftMargin = dp(5);
+        actions.addView(inspectButton, rightBtn);
+        add(access, actions, 12);
 
+        statusBox = new LinearLayout(this);
+        statusBox.setOrientation(LinearLayout.VERTICAL);
+        statusBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+        statusBox.setBackground(roundedBox(BG_INSET, BORDER_INSET, 12));
+        inspection = text("", 13.5f);
+        lastResult = text("", 13.5f);
+        mapStatus = mutedText("", 13);
+        add(statusBox, inspection, 0);
+        add(statusBox, lastResult, 4);
+        add(statusBox, mapStatus, 4);
+        add(access, statusBox, 12);
+
+        // 当日选座与抢座策略卡片
         LinearLayout booking = section(panel, "当日选座");
-        add(booking, text("在微信自习室列表点「刷新列表」或「开始等空位」，在座位图点「开始选座」。若没有悬浮按钮，先点「检测选座页」。", 14), 6);
+        add(booking, mutedText(
+                "列表页点「开始等空位 / 视觉等空位」或「刷新列表」，座位图点「开始选座 / 视觉选座」。如微信未显示悬浮胶囊，先点上方「检测选座页」。",
+                13.5f), 6);
+        divider(booking);
+
         int stored = preferences.getInt(INTERVAL, 1000);
         int selected = 0;
         for (int i = 0; i < INTERVALS.length; i++) {
@@ -100,32 +182,56 @@ public final class MainActivity extends Activity {
         }
         choice(booking, "刷新间隔", new String[]{"1 秒", "2 秒", "3 秒", "5 秒", "10 秒"}, selected,
                 index -> preferences.edit().putInt(INTERVAL, INTERVALS[index]).apply());
+        divider(booking);
+
         toggle(booking, "当前屏没有空位时下翻", preferences.getBoolean(PAN, true),
                 on -> preferences.edit().putBoolean(PAN, on).apply());
+        divider(booking);
+
         String[] panLabels = SeatLogic.panLabels();
         int storedSpeed = preferences.getInt(PAN_SPEED, 0);
         if (storedSpeed < 0 || storedSpeed >= panLabels.length) storedSpeed = 0;
         choice(booking, "翻屏速度", panLabels, storedSpeed,
                 index -> preferences.edit().putInt(PAN_SPEED, index).apply());
+        add(booking, mutedText("稳健防漏步幅更小、低惯性滑屏，减少翻过中间空位。", 12.5f), 2);
+        divider(booking);
+
+        toggle(booking, "运行期间保持屏幕常亮", preferences.getBoolean(KEEP_AWAKE, true),
+                on -> preferences.edit().putBoolean(KEEP_AWAKE, on).apply());
+        add(booking, mutedText("等座或选座时防止息屏锁屏中断，停止后自动恢复。", 12.5f), 2);
+        divider(booking);
+
+        toggle(booking, "预选或约中时震动并响铃", preferences.getBoolean(ALERT_SOUND, true),
+                on -> preferences.edit().putBoolean(ALERT_SOUND, on).apply());
+        divider(booking);
+
         toggle(booking, "找到空位后自动确认", preferences.getBoolean(AUTO, false),
                 on -> preferences.edit().putBoolean(AUTO, on).apply());
-        add(booking, text("关闭自动确认时只预选。开启前请确认能按时到馆签到。", 14), 2);
-        add(booking, action("QQ 邮箱提醒", view -> openMailSettings()), 8);
-        mailStatus = text("", 14);
-        add(booking, mailStatus, 1);
+        add(booking, mutedText("关闭时仅预选不提交；开启前请确认能按时到馆签到。", 12.5f), 2);
+        divider(booking);
 
+        add(booking, action("QQ 邮箱提醒", false, view -> openMailSettings()), 10);
+        mailStatus = mutedText("", 13);
+        add(booking, mailStatus, 6);
+
+        // 位置偏好卡片
         LinearLayout seats = section(panel, "位置偏好");
         toggle(seats, "至少 3 个空位时优先安静位置", preferences.getBoolean(SeatPreference.ENABLED, true),
                 on -> preferences.edit().putBoolean(SeatPreference.ENABLED, on).apply());
-        add(seats, text("助手根据可见座位图识别入口和过道。图外的门可在下方补充。", 14), 4);
+        add(seats, mutedText("助手根据可见座位图自动识别入口和过道，图外大门可在下方补充。", 13), 2);
         for (SeatPreference.Side side : SeatPreference.Side.values()) {
+            divider(seats);
             choice(seats, side.title, side.slots, preferences.getInt(side.key(), 0),
                     index -> preferences.edit().putInt(side.key(), index).apply());
         }
+
+        // 版本更新卡片
         LinearLayout versions = section(panel, "版本更新");
         toggle(versions, "打开时自动检查并下载新版", updates.automatic(), updates::automatic);
-        add(versions, text("从 GitHub 获取 Android 版本（含预览版）。校验通过后，由你在系统安装界面确认。", 14), 2);
-        add(versions, action("打开 GitHub 发布页", view -> AppUpdates.openReleases(this)), 6);
+        add(versions, mutedText(
+                "自动获取 GitHub 正式版与预览版，限流时自动回退备用源；安装包经 SHA-256 与签名双校验，并由你在系统界面确认。",
+                13), 2);
+        add(versions, action("打开 GitHub 发布页", false, view -> AppUpdates.openReleases(this)), 12);
     }
 
     @Override protected void onStart() {
@@ -141,11 +247,27 @@ public final class MainActivity extends Activity {
 
     private void renderUpdate() {
         String version = updates.readyVersion();
-        showText(updateStatus, updates.status());
+        String msg = updates.status();
+        showText(updateStatus, msg);
+        if (msg != null && !msg.isEmpty()) {
+            if (msg.contains("无法") || msg.contains("受限") || msg.contains("超时")
+                    || msg.contains("失效") || msg.contains("未通过") || msg.contains("HTTP")) {
+                updateStatus.setBackground(roundedBox(ERR_BG, ERR_BORDER, 12));
+                updateStatus.setTextColor(ERR_TEXT);
+            } else if (msg.contains("最新") || msg.contains("已下载") || msg.contains("已校验")
+                    || msg.contains("已就绪")) {
+                updateStatus.setBackground(roundedBox(OK_BG, OK_BORDER, 12));
+                updateStatus.setTextColor(OK_TEXT);
+            } else {
+                updateStatus.setBackground(roundedBox(BG_INSET, BORDER_INSET, 12));
+                updateStatus.setTextColor(TEXT_MUTED);
+            }
+        }
         install.setVisibility(version == null ? View.GONE : View.VISIBLE);
         if (version != null) install.setText(getString(R.string.install_update, version));
         install.setEnabled(!updates.busy());
         checkUpdates.setEnabled(!updates.busy());
+        checkUpdates.setAlpha(updates.busy() ? 0.55f : 1f);
     }
 
     @Override protected void onResume() {
@@ -154,7 +276,15 @@ public final class MainActivity extends Activity {
         showText(inspection, SeatService.inspectionSummary());
         showText(mapStatus, SeatService.visionSummary());
         showText(lastResult, getSharedPreferences(PREFS, MODE_PRIVATE).getString("last_result", ""));
+        refreshStatusBoxVisibility();
         refreshMailStatus();
+    }
+
+    private void refreshStatusBoxVisibility() {
+        boolean visible = inspection.getVisibility() == View.VISIBLE
+                || lastResult.getVisibility() == View.VISIBLE
+                || mapStatus.getVisibility() == View.VISIBLE;
+        statusBox.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
     private void refreshMailStatus() {
@@ -167,7 +297,7 @@ public final class MainActivity extends Activity {
         MailAlert.Config initial = MailAlert.load(this);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(20), dp(10), dp(20), dp(8));
+        form.setPadding(dp(20), dp(12), dp(20), dp(8));
         EditText address = new EditText(this);
         address.setSingleLine(true);
         address.setInputType(android.text.InputType.TYPE_CLASS_TEXT
@@ -185,13 +315,15 @@ public final class MainActivity extends Activity {
         enabled.setText("预约成功后自动发送邮件");
         enabled.setChecked(initial.enabled());
         add(form, enabled, 9);
-        TextView result = text("", 14);
+        TextView result = mutedText("", 13.5f);
         add(form, result, 6);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("QQ 邮箱提醒").setView(form).setPositiveButton("保存", null)
                 .setNeutralButton("发送测试邮件", null).setNegativeButton("关闭", null).create();
         dialog.show();
-        dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        }
         var saveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         var testButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
         saveButton.setOnClickListener(view -> {
@@ -232,12 +364,19 @@ public final class MainActivity extends Activity {
             ComponentName name = ComponentName.unflattenFromString(value);
             return name != null && name.flattenToString().equals(service);
         });
-        if (SeatService.connected()) {
-            status.setText("无障碍服务正在运行。");
+        boolean running = SeatService.connected();
+        if (running) {
+            stylePill(statusBadge, "● 服务运行中", OK_BG, OK_BORDER, OK_TEXT);
+            status.setText("无障碍服务已连接，切到微信选座页即可自动显示顶部悬浮胶囊。");
+        } else if (active) {
+            stylePill(statusBadge, "● 等待重连", WARN_BG, WARN_BORDER, WARN_TEXT);
+            status.setText("系统无障碍开关已开，但服务暂未连接。可在无障碍设置中重新开关一次。");
         } else {
-            status.setText(active ? "系统开关已开，服务暂未连接。可在系统设置中重新开关一次。"
-                    : "无障碍未开启。请到系统设置中启用「微信选座助手」。");
+            stylePill(statusBadge, "● 无障碍未开启", WARN_BG, WARN_BORDER, WARN_TEXT);
+            status.setText("尚未开启无障碍服务。请点下方「无障碍设置」启用「微信选座助手」。");
         }
+        styleActionButton(accessibilityButton, !running);
+        styleActionButton(inspectButton, running);
     }
 
     private void showText(TextView view, String value) {
@@ -245,19 +384,32 @@ public final class MainActivity extends Activity {
         view.setVisibility(value == null || value.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
-    private LinearLayout section(LinearLayout parent, String title) {
+    private LinearLayout card(LinearLayout parent, int topMargin) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(15), dp(16), dp(14));
-        GradientDrawable surface = new GradientDrawable();
-        surface.setColor(Color.WHITE);
-        surface.setCornerRadius(dp(16));
-        box.setBackground(surface);
-        TextView heading = text(title, 19);
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+        box.setBackground(roundedBox(BG_CARD, BORDER_CARD, 18));
+        box.setElevation(dp(2));
+        add(parent, box, topMargin);
+        return box;
+    }
+
+    private LinearLayout section(LinearLayout parent, String title) {
+        LinearLayout box = card(parent, 12);
+        TextView heading = text(title, 17.5f);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         add(box, heading, 0);
-        add(parent, box, 12);
         return box;
+    }
+
+    private void divider(LinearLayout parent) {
+        View line = new View(this);
+        line.setBackgroundColor(DIVIDER);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        params.topMargin = dp(8);
+        params.bottomMargin = dp(4);
+        parent.addView(line, params);
     }
 
     private LinearLayout row() {
@@ -270,23 +422,84 @@ public final class MainActivity extends Activity {
         return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
     }
 
-    private Button action(String title, View.OnClickListener listener) {
+    private TextView pill(String label, int bgColor, int strokeColor, int textColor) {
+        TextView badge = new TextView(this);
+        badge.setTextSize(12);
+        badge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        badge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        stylePill(badge, label, bgColor, strokeColor, textColor);
+        return badge;
+    }
+
+    private void stylePill(TextView badge, String label, int bgColor, int strokeColor, int textColor) {
+        badge.setText(label);
+        badge.setTextColor(textColor);
+        badge.setBackground(roundedBox(bgColor, strokeColor, 999));
+    }
+
+    private Drawable roundedBox(int fillColor, int strokeColor, int radiusDp) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(fillColor);
+        shape.setCornerRadius(dp(radiusDp));
+        if (strokeColor != Color.TRANSPARENT) {
+            shape.setStroke(dp(1), strokeColor);
+        }
+        return shape;
+    }
+
+    private Drawable rippleBox(int fillColor, int strokeColor, int rippleColor, int radiusDp) {
+        Drawable content = roundedBox(fillColor, strokeColor, radiusDp);
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, null);
+    }
+
+    private Button compactButton(String title, View.OnClickListener listener) {
         Button button = new Button(this);
         button.setText(title);
         button.setAllCaps(false);
-        button.setMinHeight(dp(48));
-        button.setTextColor(Color.rgb(20, 91, 83));
-        button.setBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(219, 239, 233)));
+        button.setTextSize(13.5f);
+        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        button.setMinHeight(dp(40));
+        button.setMinimumHeight(dp(40));
+        button.setPadding(dp(14), dp(6), dp(14), dp(6));
+        button.setStateListAnimator(null);
+        button.setTextColor(BRAND_PRIMARY);
+        button.setBackground(rippleBox(BRAND_SOFT, BRAND_SOFT_BORDER, Color.argb(38, 20, 108, 96), 20));
         button.setOnClickListener(listener);
         return button;
+    }
+
+    private Button action(String title, boolean primary, View.OnClickListener listener) {
+        Button button = new Button(this);
+        button.setText(title);
+        button.setAllCaps(false);
+        button.setTextSize(15);
+        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        button.setMinHeight(dp(48));
+        button.setMinimumHeight(dp(48));
+        button.setPadding(dp(14), dp(10), dp(14), dp(10));
+        button.setStateListAnimator(null);
+        styleActionButton(button, primary);
+        button.setOnClickListener(listener);
+        return button;
+    }
+
+    private void styleActionButton(Button button, boolean primary) {
+        if (primary) {
+            button.setTextColor(Color.WHITE);
+            button.setBackground(rippleBox(BRAND_PRIMARY, Color.TRANSPARENT, Color.argb(56, 255, 255, 255), 12));
+        } else {
+            button.setTextColor(BRAND_PRIMARY);
+            button.setBackground(rippleBox(BRAND_SOFT, BRAND_SOFT_BORDER, Color.argb(38, 20, 108, 96), 12));
+        }
     }
 
     private void toggle(LinearLayout parent, String label, boolean checked, java.util.function.Consumer<Boolean> save) {
         Switch field = new Switch(this);
         field.setText(label);
-        field.setTextSize(16);
+        field.setTextColor(TEXT_PRIMARY);
+        field.setTextSize(15.5f);
         field.setMinHeight(dp(48));
-        field.setSwitchPadding(dp(8));
+        field.setSwitchPadding(dp(12));
         field.setChecked(checked);
         field.setOnCheckedChangeListener((button, on) -> save.accept(on));
         add(parent, field, 2);
@@ -295,34 +508,62 @@ public final class MainActivity extends Activity {
     private void choice(LinearLayout parent, String title, String[] values, int selected,
                         java.util.function.IntConsumer save) {
         LinearLayout line = row();
-        line.addView(text(title, 15), weighted(1));
+        TextView label = text(title, 15.5f);
+        line.addView(label, weighted(1f));
+
+        LinearLayout pickerBox = new LinearLayout(this);
+        pickerBox.setGravity(Gravity.CENTER_VERTICAL);
+        pickerBox.setPadding(dp(8), 0, dp(2), 0);
+        pickerBox.setBackground(roundedBox(BG_INSET, BORDER_INSET, 10));
+
         Spinner field = new Spinner(this);
-        ArrayAdapter<String> options = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, values);
+        ArrayAdapter<String> options = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, values) {
+            @Override public View getView(int position, View convertView, ViewGroup parentGroup) {
+                View view = super.getView(position, convertView, parentGroup);
+                if (view instanceof TextView tv) {
+                    tv.setTextColor(TEXT_PRIMARY);
+                    tv.setTextSize(14.5f);
+                    tv.setSingleLine(true);
+                    tv.setEllipsize(TextUtils.TruncateAt.END);
+                }
+                return view;
+            }
+        };
         options.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         field.setAdapter(options);
-        field.setMinimumHeight(dp(48));
+        field.setMinimumHeight(dp(44));
         field.setContentDescription(title);
         field.setSelection(selected >= 0 && selected < values.length ? selected : 0);
         field.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+            @Override public void onItemSelected(AdapterView<?> parentView, View view, int position, long id) {
                 save.accept(position);
             }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
+            @Override public void onNothingSelected(AdapterView<?> parentView) {}
         });
-        line.addView(field, weighted(1.45f));
-        add(parent, line, 2);
+        pickerBox.addView(field, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams boxParams = weighted(1.18f);
+        boxParams.leftMargin = dp(10);
+        line.addView(pickerBox, boxParams);
+        add(parent, line, 4);
     }
 
-    private TextView text(String value, int size) {
+    private TextView text(String value, float size) {
         TextView view = new TextView(this);
         view.setText(value);
-        view.setTextColor(Color.rgb(22, 51, 47));
+        view.setTextColor(TEXT_PRIMARY);
         view.setTextSize(size);
         view.setLineSpacing(dp(3), 1f);
         return view;
     }
 
-    private void add(LinearLayout panel, android.view.View view, int margin) {
+    private TextView mutedText(String value, float size) {
+        TextView view = text(value, size);
+        view.setTextColor(TEXT_MUTED);
+        return view;
+    }
+
+    private void add(LinearLayout panel, View view, int margin) {
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.topMargin = dp(margin);

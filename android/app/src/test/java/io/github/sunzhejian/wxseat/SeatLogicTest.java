@@ -13,7 +13,7 @@ import static org.junit.Assert.assertTrue;
 public class SeatLogicTest {
     @Test public void panProfilesAndFallback() {
         SeatLogic.PanProfile steady = SeatLogic.panProfile(0);
-        assertEquals("稳健防漏（推荐）", steady.label());
+        assertEquals("稳健防漏", steady.label());
         assertTrue(steady.lowerRatio() - steady.upperRatio() < 0.40f);
         assertTrue(steady.holdMs() >= 100L);
         assertEquals(steady, SeatLogic.panProfile(-1));

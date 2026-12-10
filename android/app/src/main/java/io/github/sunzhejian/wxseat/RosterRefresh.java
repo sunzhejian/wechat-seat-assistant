@@ -209,5 +209,51 @@ final class RosterRefresh {
         return samples != 0 && blue >= Math.max(3, samples * .07);
     }
 
+    /**
+     * 在自习室列表页右侧余位列（75%~90% 宽）检测蓝色余位数字行，返回可直接点击进房的行区域。
+     * 已满/关闭均为灰色，不会触发误检。
+     */
+    static List<SeatLogic.Box> findVacantRows(SeatLogic.Box window, int listTop, int listBottom,
+                                              IntBinaryOperator pixel) {
+        int width = window.right() - window.left();
+        int height = window.bottom() - window.top();
+        if (width <= 0 || height <= 0 || listBottom <= listTop) return List.of();
+        int scanLeft = window.left() + Math.round(width * .75f);
+        int scanRight = window.left() + Math.round(width * .90f);
+        int tapLeft = window.left() + Math.round(width * .14f);
+        int tapRight = window.left() + Math.round(width * .72f);
+        int stepX = Math.max(1, (scanRight - scanLeft) / 48);
+        int minBandHeight = Math.max(4, Math.round(height * .006f));
+        int mergeGap = Math.max(3, Math.round(height * .008f));
+        List<int[]> rawBands = new ArrayList<>();
+        int start = -1, lastHit = -1;
+        for (int y = listTop; y < listBottom; y++) {
+            int blue = 0;
+            for (int x = scanLeft; x < scanRight; x += stepX) {
+                int c = pixel.applyAsInt(x, y);
+                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                if (b >= 150 && b - r >= 60 && b - g >= 15) blue++;
+            }
+            if (blue >= 2) {
+                if (start == -1) start = y;
+                lastHit = y;
+            } else if (start != -1 && y - lastHit > mergeGap) {
+                if (lastHit - start + 1 >= minBandHeight) rawBands.add(new int[]{start, lastHit + 1});
+                start = -1;
+            }
+        }
+        if (start != -1 && lastHit - start + 1 >= minBandHeight) {
+            rawBands.add(new int[]{start, lastHit + 1});
+        }
+        List<SeatLogic.Box> rows = new ArrayList<>(rawBands.size());
+        for (int[] band : rawBands) {
+            int pad = Math.max(6, (band[1] - band[0]) / 2);
+            int top = Math.max(listTop, band[0] - pad);
+            int bottom = Math.min(listBottom, band[1] + pad);
+            rows.add(new SeatLogic.Box(tapLeft, top, tapRight, bottom));
+        }
+        return rows;
+    }
+
     private RosterRefresh() {}
 }

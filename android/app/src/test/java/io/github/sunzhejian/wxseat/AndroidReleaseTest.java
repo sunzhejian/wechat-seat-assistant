@@ -45,4 +45,16 @@ public class AndroidReleaseTest {
         assertThrows(IllegalArgumentException.class, () -> new AndroidRelease("0.6.0", 1, "xyz"));
         assertThrows(IllegalArgumentException.class, () -> new AndroidRelease("0.6.0", 0, "a".repeat(64)));
     }
+
+    @Test public void parsesAtomTagsAndBomSha256SumsForRateLimitFallback() {
+        String atom = "<feed><entry><link href=\"https://github.com/sunzhejian/wechat-seat-assistant/releases/tag/v0.7.0\"/></entry>"
+                + "<entry><link href=\"https://github.com/sunzhejian/wechat-seat-assistant/releases/tag/v0.7.2\"/></entry>"
+                + "<entry><link href=\"https://github.com/sunzhejian/wechat-seat-assistant/releases/tag/v0.7.1\"/></entry></feed>";
+        assertEquals(java.util.List.of("0.7.2", "0.7.1", "0.7.0"), AndroidRelease.versionsFromAtom(atom));
+        String hash = "58f1de62ab383821e1b321603e75a6916909ad2e007e89c25f9230fe4e0d2908";
+        String sums = "\uFEFF" + hash + "  WechatSeatAssistant-v0.7.2-android.apk\n"
+                + "ed2252bf1eddc92c9c73fe25edf58c285ee39dc0e9d5f3887be114b37bee080a  WechatSeatAssistant-v0.7.2-windows-x64.zip\n";
+        assertEquals(hash, AndroidRelease.sha256FromSums(sums, "0.7.2"));
+        assertEquals(null, AndroidRelease.sha256FromSums(sums, "0.7.1"));
+    }
 }

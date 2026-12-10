@@ -26,7 +26,7 @@ final class SeatLogic {
 
     private static final PanProfile[] PAN_PROFILES = {
             // 步幅 38%（>55% 重叠）+ 末段停顿 110ms 消除 WebView 惯性猛滑，避免跳过中间座位。
-            new PanProfile("稳健防漏（推荐）", 0.31f, 0.69f, 320L, 110L, 280L),
+            new PanProfile("稳健防漏", 0.31f, 0.69f, 320L, 110L, 280L),
             new PanProfile("标准", 0.28f, 0.72f, 270L, 90L, 240L),
             new PanProfile("快速", 0.25f, 0.75f, 220L, 70L, 200L),
     };

@@ -104,8 +104,14 @@ final class AppUpdates {
                     message = "无法验证 GitHub 的安全连接，请检查网络和系统时间。";
                 } catch (Exception unavailable) {
                     String detail = unavailable.getMessage();
-                    String reason = detail != null && detail.matches("GitHub HTTP [0-9]{3}")
-                            ? detail : "暂时无法获取更新";
+                    String reason;
+                    if ("GitHub HTTP 403".equals(detail) || "GitHub HTTP 429".equals(detail)) {
+                        reason = "GitHub 请求受限（" + detail + "）";
+                    } else if (detail != null && detail.matches("GitHub HTTP [0-9]{3}")) {
+                        reason = detail;
+                    } else {
+                        reason = "暂时无法获取更新";
+                    }
                     message = reason + "，可稍后重试或打开发布页。";
                     android.util.Log.w("AppUpdates", unavailable.getClass().getSimpleName());
                 }

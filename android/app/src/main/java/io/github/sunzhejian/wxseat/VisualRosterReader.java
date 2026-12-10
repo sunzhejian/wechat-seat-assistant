@@ -22,9 +22,14 @@ import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 
-/** Reads the bottom navigation on the device when WeChat omits its accessibility controls. */
+/** Reads WeChat list tabs and seat-map buttons locally when XWeb hides accessibility DOM controls. */
 final class VisualRosterReader implements AutoCloseable {
-    record Result(RosterRefresh.Screen screen, boolean paused) {}
+    record Result(
+            RosterRefresh.Screen screen,
+            VisualSeatMap.Controls mapControls,
+            List<SeatLogic.Box> vacantRows,
+            SeatLogic.Feedback feedback,
+            boolean paused) {}
 
     private static final long FRESH_OCR_LIMIT_MS = 1200;
 
@@ -33,7 +38,8 @@ final class VisualRosterReader implements AutoCloseable {
     private final Map<RosterRefresh.Tab, RosterRefresh.Pattern> patterns = new EnumMap<>(RosterRefresh.Tab.class);
     private boolean missedFrame;
 
-    void read(Bitmap image, Rect window, boolean allowOcrResult, Executor main, Consumer<Result> complete) {
+    void read(Bitmap image, Rect window, boolean allowOcrResult, boolean detectVacancies,
+              boolean forceOcr, Executor main, Consumer<Result> complete) {
         long capturedAt = SystemClock.uptimeMillis();
         Rect region = new Rect(window);
         if (!region.intersect(0, 0, image.getWidth(), image.getHeight())) {
@@ -42,23 +48,27 @@ final class VisualRosterReader implements AutoCloseable {
             return;
         }
         SeatLogic.Box bounds = new SeatLogic.Box(region.left, region.top, region.right, region.bottom);
-        for (RosterRefresh.Pattern pattern : patterns.values()) {
-            RosterRefresh.Screen match = pattern.match(bounds, image::getPixel);
-            if (match != null) {
-                missedFrame = false;
+        if (!forceOcr) {
+            for (RosterRefresh.Pattern pattern : patterns.values()) {
+                RosterRefresh.Screen match = pattern.match(bounds, image::getPixel);
+                if (match != null) {
+                    missedFrame = false;
+                    List<SeatLogic.Box> vacancies = detectVacancies && match.active() == RosterRefresh.Tab.ROOMS
+                            ? scanVacantRows(match, bounds, image) : List.of();
+                    image.recycle();
+                    complete.accept(new Result(match, null, vacancies, SeatLogic.Feedback.WAIT, false));
+                    return;
+                }
+            }
+            // A transition animation can hide both tabs for a frame. Check again before running OCR.
+            if (!patterns.isEmpty() && !missedFrame && !allowOcrResult) {
+                missedFrame = true;
                 image.recycle();
-                complete.accept(new Result(match, false));
+                complete.accept(null);
                 return;
             }
         }
-        // A transition animation can hide both tabs for a frame. Check again before running OCR.
-        if (!patterns.isEmpty() && !missedFrame) {
-            missedFrame = true;
-            image.recycle();
-            complete.accept(null);
-            return;
-        }
-        // 保留上半屏（0..58% 全宽）以同时覆盖列表页「默认分组」及首页「常用座位 / 去选座 / 明日预约 / 待签到」。
+        // 保留上半屏（0..58% 全宽）以覆盖列表「默认分组」、首页卡片及座位图顶栏/图例，底栏保留 86..100%。
         int header = Math.round(region.height() * .58f);
         int footer = Math.round(region.height() * .86f);
         int gap = 16;
@@ -87,12 +97,11 @@ final class VisualRosterReader implements AutoCloseable {
                 Result result;
                 try {
                     result = task.isSuccessful()
-                            ? identify(task.getResult(), region, image, header + gap, footerOffset) : null;
+                            ? identify(task.getResult(), region, image, header + gap, footerOffset, detectVacancies) : null;
                     if (result != null && result.screen() != null) {
                         RosterRefresh.Screen screen = result.screen();
                         patterns.put(screen.active(), new RosterRefresh.Pattern(screen, bounds, image::getPixel));
                         missedFrame = false;
-                        // 仅当 OCR 耗时过久且需要驱动点击时丢弃旧帧，下一帧由 1ms 模板匹配立刻接管。
                         if (!allowOcrResult && SystemClock.uptimeMillis() - capturedAt >= FRESH_OCR_LIMIT_MS) {
                             result = null;
                         }
@@ -112,10 +121,15 @@ final class VisualRosterReader implements AutoCloseable {
         }
     }
 
-    private static Result identify(Text text, Rect window, Bitmap image, int footerTop, int footerOffset) {
-        String words = SeatLogic.controlLabel(text.getText());
-        if (SeatLogic.feedback(words, false) == SeatLogic.Feedback.PAUSE) {
-            return new Result(null, true);
+    private static Result identify(Text text, Rect window, Bitmap image, int footerTop, int footerOffset,
+                                   boolean detectVacancies) {
+        String rawText = text.getText();
+        String words = SeatLogic.controlLabel(rawText);
+        boolean success = words.contains("预约成功")
+                || (words.contains("签到帮助") && (words.contains("去扫码") || words.contains("二维码签到")));
+        SeatLogic.Feedback feedback = SeatLogic.feedback(rawText, success);
+        if (feedback == SeatLogic.Feedback.PAUSE) {
+            return new Result(null, null, List.of(), feedback, true);
         }
         List<RosterRefresh.Label> labels = new ArrayList<>();
         for (Text.TextBlock block : text.getTextBlocks()) {
@@ -128,14 +142,45 @@ final class VisualRosterReader implements AutoCloseable {
                 }
             }
         }
-        RosterRefresh.Screen screen = RosterRefresh.identify(labels, new SeatLogic.Box(0, 0, window.width(), window.height()),
-                (x, y) -> image.getPixel(window.left + x, window.top + y));
-        if (screen == null) return null;
-        List<SeatLogic.Box> tabs = new ArrayList<>();
-        for (SeatLogic.Box tab : screen.tabs()) tabs.add(offset(tab, window));
-        SeatLogic.Box heading = screen.heading() == null ? null : offset(screen.heading(), window);
+        SeatLogic.Box localWindow = new SeatLogic.Box(0, 0, window.width(), window.height());
         SeatLogic.Box fullWindow = new SeatLogic.Box(window.left, window.top, window.right, window.bottom);
-        return new Result(new RosterRefresh.Screen(screen.active(), List.copyOf(tabs), heading, fullWindow), false);
+
+        RosterRefresh.Screen screen = RosterRefresh.identify(labels, localWindow,
+                (x, y) -> image.getPixel(window.left + x, window.top + y));
+        if (screen != null) {
+            List<SeatLogic.Box> tabs = new ArrayList<>();
+            for (SeatLogic.Box tab : screen.tabs()) tabs.add(offset(tab, window));
+            SeatLogic.Box heading = screen.heading() == null ? null : offset(screen.heading(), window);
+            RosterRefresh.Screen fullScreen = new RosterRefresh.Screen(screen.active(), List.copyOf(tabs), heading, fullWindow);
+            List<SeatLogic.Box> vacancies = detectVacancies && fullScreen.active() == RosterRefresh.Tab.ROOMS
+                    ? scanVacantRows(fullScreen, fullWindow, image) : List.of();
+            return new Result(fullScreen, null, vacancies, feedback, false);
+        }
+
+        VisualSeatMap.Controls controls = VisualSeatMap.identifyControls(labels, localWindow);
+        if (controls != null) {
+            VisualSeatMap.Controls fullControls = new VisualSeatMap.Controls(
+                    controls.back() == null ? null : offset(controls.back(), window),
+                    offset(controls.refresh(), window),
+                    offset(controls.confirm(), window),
+                    offset(controls.mapArea(), window),
+                    fullWindow,
+                    controls.roomName());
+            return new Result(null, fullControls, List.of(), feedback, false);
+        }
+
+        if (feedback != SeatLogic.Feedback.WAIT) {
+            return new Result(null, null, List.of(), feedback, false);
+        }
+        return null;
+    }
+
+    private static List<SeatLogic.Box> scanVacantRows(RosterRefresh.Screen screen, SeatLogic.Box window, Bitmap image) {
+        int listTop = screen.heading() != null
+                ? screen.heading().bottom() + Math.round((window.bottom() - window.top()) * .015f)
+                : window.top() + Math.round((window.bottom() - window.top()) * .17f);
+        int footerTop = screen.tapTarget().top() - Math.round((window.bottom() - window.top()) * .015f);
+        return RosterRefresh.findVacantRows(window, listTop, footerTop, image::getPixel);
     }
 
     private static void addLabel(List<RosterRefresh.Label> labels, String text, Rect box,

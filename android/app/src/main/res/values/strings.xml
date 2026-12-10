@@ -5,11 +5,11 @@
     <string name="service_description">仅在手动启动后读取微信座位图，在设备上识别空位并操作已开启的选座功能。</string>
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#176B62</item>
+        <item name="android:colorAccent">#146C60</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:statusBarColor">#F4F8F6</item>
-        <item name="android:navigationBarColor">#F4F8F6</item>
-        <item name="android:windowBackground">#F4F8F6</item>
+        <item name="android:statusBarColor">#F1F6F4</item>
+        <item name="android:navigationBarColor">#F1F6F4</item>
+        <item name="android:windowBackground">#F1F6F4</item>
     </style>
 </resources>
