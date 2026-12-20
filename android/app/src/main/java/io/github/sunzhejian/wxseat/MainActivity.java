@@ -13,10 +13,11 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.provider.Settings;
-import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -73,53 +74,43 @@ public final class MainActivity extends Activity {
     private Button install;
     private Button checkUpdates;
     private final Runnable renderUpdate = this::renderUpdate;
+    private final Runnable checkConnection = this::refreshStatus;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         updates = AppUpdates.get(this);
         SharedPreferences preferences = getSharedPreferences(PREFS, MODE_PRIVATE);
 
+        getWindow().setDecorFitsSystemWindows(false);
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG_PAGE);
-        scroll.setFitsSystemWindows(true);
-        scroll.setClipToPadding(false);
+        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+            var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                    | WindowInsets.Type.ime());
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return insets;
+        });
 
         LinearLayout panel = new LinearLayout(this);
-        panel.setPadding(dp(16), dp(14), dp(16), dp(28));
+        int gutter = dp(getResources().getConfiguration().screenWidthDp < 360 ? 10 : 16);
+        panel.setPadding(gutter, dp(14), gutter, dp(28));
         panel.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(panel);
+        scroll.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            int padding = Math.max(gutter, (v.getWidth() - v.getPaddingLeft() - v.getPaddingRight() - dp(600)) / 2);
+            if (padding != panel.getPaddingLeft()) panel.setPadding(padding, dp(14), padding, dp(28));
+        });
         setContentView(scroll);
 
         // 顶部概览卡片：标题、版本徽章、实时运行状态与更新入口
         LinearLayout hero = card(panel, 0);
-        LinearLayout titleRow = row();
-        LinearLayout titleGroup = new LinearLayout(this);
-        titleGroup.setOrientation(LinearLayout.HORIZONTAL);
-        titleGroup.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text("微信选座助手", 22);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        titleGroup.addView(title);
-
         TextView versionBadge = pill("v" + updates.version(), BRAND_SOFT, BRAND_SOFT_BORDER, BRAND_PRIMARY);
-        LinearLayout.LayoutParams verParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        verParams.leftMargin = dp(8);
-        titleGroup.addView(versionBadge, verParams);
-        titleRow.addView(titleGroup, weighted(1));
-
-        checkUpdates = compactButton("检查更新", view -> updates.check(true));
-        titleRow.addView(checkUpdates);
-        add(hero, titleRow, 0);
-
-        LinearLayout statusRow = row();
+        add(hero, pair(title, versionBadge, PairStyle.TITLE), 0);
         statusBadge = pill("● 无障碍未开启", WARN_BG, WARN_BORDER, WARN_TEXT);
-        statusRow.addView(statusBadge);
-        TextView tagline = mutedText("本地识别 · 仅操作已开启功能", 12.5f);
-        LinearLayout.LayoutParams tagParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tagParams.leftMargin = dp(10);
-        statusRow.addView(tagline, tagParams);
-        add(hero, statusRow, 10);
+        checkUpdates = compactButton("检查更新", view -> updates.check(true));
+        add(hero, pair(statusBadge, checkUpdates, PairStyle.STATUS), 8);
 
         updateStatus = text("", 13.5f);
         updateStatus.setPadding(dp(12), dp(9), dp(12), dp(9));
@@ -134,12 +125,8 @@ public final class MainActivity extends Activity {
         status = mutedText("", 14);
         add(access, status, 6);
 
-        LinearLayout actions = row();
         accessibilityButton = action("无障碍设置", true,
                 view -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        LinearLayout.LayoutParams leftBtn = weighted(1);
-        leftBtn.rightMargin = dp(5);
-        actions.addView(accessibilityButton, leftBtn);
 
         inspectButton = action("检测选座页", false, view -> {
             if (SeatService.connected()) {
@@ -151,10 +138,7 @@ public final class MainActivity extends Activity {
             }
             refreshStatusBoxVisibility();
         });
-        LinearLayout.LayoutParams rightBtn = weighted(1);
-        rightBtn.leftMargin = dp(5);
-        actions.addView(inspectButton, rightBtn);
-        add(access, actions, 12);
+        add(access, pair(accessibilityButton, inspectButton, PairStyle.ACTIONS), 12);
 
         statusBox = new LinearLayout(this);
         statusBox.setOrientation(LinearLayout.VERTICAL);
@@ -171,7 +155,7 @@ public final class MainActivity extends Activity {
         // 当日选座与抢座策略卡片
         LinearLayout booking = section(panel, "当日选座");
         add(booking, mutedText(
-                "列表页点「开始等空位 / 视觉等空位」或「刷新列表」，座位图点「开始选座 / 视觉选座」。如微信未显示悬浮胶囊，先点上方「检测选座页」。",
+                "在微信列表等多个房间，或进入座位图只等当前房间。悬浮按钮显示「视觉」时，助手会在手机上识别画面。",
                 13.5f), 6);
         divider(booking);
 
@@ -184,7 +168,7 @@ public final class MainActivity extends Activity {
                 index -> preferences.edit().putInt(INTERVAL, INTERVALS[index]).apply());
         divider(booking);
 
-        toggle(booking, "当前屏没有空位时下翻", preferences.getBoolean(PAN, true),
+        toggle(booking, "本屏无空位时下翻", preferences.getBoolean(PAN, true),
                 on -> preferences.edit().putBoolean(PAN, on).apply());
         divider(booking);
 
@@ -196,18 +180,19 @@ public final class MainActivity extends Activity {
         add(booking, mutedText("稳健防漏步幅更小、低惯性滑屏，减少翻过中间空位。", 12.5f), 2);
         divider(booking);
 
-        toggle(booking, "运行期间保持屏幕常亮", preferences.getBoolean(KEEP_AWAKE, true),
+        toggle(booking, "等座时保持屏幕常亮", preferences.getBoolean(KEEP_AWAKE, true),
                 on -> preferences.edit().putBoolean(KEEP_AWAKE, on).apply());
         add(booking, mutedText("等座或选座时防止息屏锁屏中断，停止后自动恢复。", 12.5f), 2);
         divider(booking);
 
-        toggle(booking, "预选或约中时震动并响铃", preferences.getBoolean(ALERT_SOUND, true),
+        toggle(booking, "预选或预约成功时提醒", preferences.getBoolean(ALERT_SOUND, true),
                 on -> preferences.edit().putBoolean(ALERT_SOUND, on).apply());
+        add(booking, mutedText("用振动和提示音提醒你查看微信。", 12.5f), 2);
         divider(booking);
 
         toggle(booking, "找到空位后自动确认", preferences.getBoolean(AUTO, false),
                 on -> preferences.edit().putBoolean(AUTO, on).apply());
-        add(booking, mutedText("关闭时仅预选不提交；开启前请确认能按时到馆签到。", 12.5f), 2);
+        add(booking, mutedText("默认仅预选。自动确认前请确保能按时签到。视觉模式读不清房间或预选座号时，需手动确认。", 12.5f), 2);
         divider(booking);
 
         add(booking, action("QQ 邮箱提醒", false, view -> openMailSettings()), 10);
@@ -242,6 +227,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         updates.detach(renderUpdate);
+        status.removeCallbacks(checkConnection);
         super.onStop();
     }
 
@@ -273,6 +259,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         refreshStatus();
+        status.postDelayed(checkConnection, 1800);
         showText(inspection, SeatService.inspectionSummary());
         showText(mapStatus, SeatService.visionSummary());
         showText(lastResult, getSharedPreferences(PREFS, MODE_PRIVATE).getString("last_result", ""));
@@ -302,30 +289,37 @@ public final class MainActivity extends Activity {
         address.setSingleLine(true);
         address.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        address.setHint("QQ 邮箱（发件和收件地址相同）");
+        address.setHint("QQ 邮箱");
         address.setText(initial.address());
         add(form, address, 0);
         EditText code = new EditText(this);
         code.setSingleLine(true);
         code.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        code.setHint(initial.encrypted().isEmpty() ? "SMTP 授权码" : "SMTP 授权码（留空沿用）");
+        code.setHint("SMTP 授权码");
         add(form, code, 8);
+        if (!initial.encrypted().isEmpty()) add(form, mutedText("授权码留空可沿用原设置。", 13), 4);
         CheckBox enabled = new CheckBox(this);
         enabled.setText("预约成功后自动发送邮件");
+        enabled.setMinHeight(dp(48));
         enabled.setChecked(initial.enabled());
         add(form, enabled, 9);
+        Button testButton = action("保存并发送测试邮件", false, null);
+        add(form, testButton, 8);
         TextView result = mutedText("", 13.5f);
+        result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(form, result, 6);
+        ScrollView content = new ScrollView(this);
+        content.addView(form);
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("QQ 邮箱提醒").setView(form).setPositiveButton("保存", null)
-                .setNeutralButton("发送测试邮件", null).setNegativeButton("关闭", null).create();
-        dialog.show();
+                .setTitle("QQ 邮箱提醒").setView(content).setPositiveButton("保存", null)
+                .setNegativeButton("关闭", null).create();
         if (dialog.getWindow() != null) {
-            dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
+        dialog.show();
         var saveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        var testButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
         saveButton.setOnClickListener(view -> {
             if (saveMail(address, code, enabled, result) != null) dialog.dismiss();
         });
@@ -412,14 +406,38 @@ public final class MainActivity extends Activity {
         parent.addView(line, params);
     }
 
-    private LinearLayout row() {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        return row;
-    }
+    private enum PairStyle { TITLE, STATUS, ACTIONS, CHOICE }
 
-    private LinearLayout.LayoutParams weighted(float weight) {
-        return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
+    // 以实际字宽和卡片可用宽度决定是否换行，保留原有控件、焦点和选择状态。
+    private LinearLayout pair(View first, View second, PairStyle style) {
+        int gap = dp(10);
+        boolean equal = style == PairStyle.ACTIONS;
+        boolean fillRight = equal || style == PairStyle.CHOICE;
+        LinearLayout pair = new LinearLayout(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                first.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED);
+                second.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED);
+                int a = first.getMeasuredWidth(), b = second.getMeasuredWidth();
+                int needed = gap + (equal ? 2 * Math.max(a, b) : a + b);
+                boolean stack = MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED
+                        && needed > MeasureSpec.getSize(widthSpec);
+                setOrientation(stack ? VERTICAL : HORIZONTAL);
+                LayoutParams left = (LayoutParams) first.getLayoutParams();
+                LayoutParams right = (LayoutParams) second.getLayoutParams();
+                left.width = equal ? (stack ? LayoutParams.MATCH_PARENT : 0) : LayoutParams.WRAP_CONTENT;
+                left.weight = equal && !stack ? 1 : 0;
+                right.width = stack && style != PairStyle.TITLE ? LayoutParams.MATCH_PARENT
+                        : !stack && fillRight ? 0 : LayoutParams.WRAP_CONTENT;
+                right.weight = !stack && fillRight ? 1 : 0;
+                right.leftMargin = stack ? 0 : fillRight ? gap : Math.max(gap, MeasureSpec.getSize(widthSpec) - a - b);
+                right.topMargin = stack ? dp(6) : 0;
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        pair.setGravity(Gravity.CENTER_VERTICAL);
+        pair.addView(first, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pair.addView(second, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        return pair;
     }
 
     private TextView pill(String label, int bgColor, int strokeColor, int textColor) {
@@ -458,8 +476,8 @@ public final class MainActivity extends Activity {
         button.setAllCaps(false);
         button.setTextSize(13.5f);
         button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        button.setMinHeight(dp(40));
-        button.setMinimumHeight(dp(40));
+        button.setMinHeight(dp(48));
+        button.setMinimumHeight(dp(48));
         button.setPadding(dp(14), dp(6), dp(14), dp(6));
         button.setStateListAnimator(null);
         button.setTextColor(BRAND_PRIMARY);
@@ -507,9 +525,7 @@ public final class MainActivity extends Activity {
 
     private void choice(LinearLayout parent, String title, String[] values, int selected,
                         java.util.function.IntConsumer save) {
-        LinearLayout line = row();
         TextView label = text(title, 15.5f);
-        line.addView(label, weighted(1f));
 
         LinearLayout pickerBox = new LinearLayout(this);
         pickerBox.setGravity(Gravity.CENTER_VERTICAL);
@@ -523,15 +539,15 @@ public final class MainActivity extends Activity {
                 if (view instanceof TextView tv) {
                     tv.setTextColor(TEXT_PRIMARY);
                     tv.setTextSize(14.5f);
-                    tv.setSingleLine(true);
-                    tv.setEllipsize(TextUtils.TruncateAt.END);
+                    tv.setSingleLine(false);
+                    tv.setEllipsize(null);
                 }
                 return view;
             }
         };
         options.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         field.setAdapter(options);
-        field.setMinimumHeight(dp(44));
+        field.setMinimumHeight(dp(48));
         field.setContentDescription(title);
         field.setSelection(selected >= 0 && selected < values.length ? selected : 0);
         field.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
@@ -542,10 +558,7 @@ public final class MainActivity extends Activity {
         });
         pickerBox.addView(field, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams boxParams = weighted(1.18f);
-        boxParams.leftMargin = dp(10);
-        line.addView(pickerBox, boxParams);
-        add(parent, line, 4);
+        add(parent, pair(label, pickerBox, PairStyle.CHOICE), 4);
     }
 
     private TextView text(String value, float size) {

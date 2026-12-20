@@ -9,6 +9,7 @@ import java.util.regex.Pattern;
 final class SeatLogic {
     static final Pattern NUMBER = Pattern.compile("[0-9]{1,5}");
     private static final Pattern DECORATION = Pattern.compile("[\\p{Z}\\s\\p{P}\\p{S}\\p{Co}]");
+    private static final Pattern SPACING = Pattern.compile("[\\p{Z}\\t\\r ]+");
     private static final Pattern PAUSE = Pattern.compile(
             "操作(?:过于|太)?频繁|访问(?:过于|太)?频繁|请求(?:过于|太)?频繁"
             + "|请稍后再试|安全验证|验证码|请重新登录|已有(?:有效)?预约|已有座位"
@@ -106,10 +107,23 @@ final class SeatLogic {
     }
 
     static Feedback feedback(String text, boolean success) {
+        String compact = SPACING.matcher(text).replaceAll("");
+        if (PAUSE.matcher(compact).find()) return Feedback.PAUSE;
+        if (TAKEN.matcher(compact).find()) return Feedback.TAKEN;
         if (success) return Feedback.SUCCESS;
-        if (PAUSE.matcher(text).find()) return Feedback.PAUSE;
-        if (TAKEN.matcher(text).find()) return Feedback.TAKEN;
         return Feedback.WAIT;
+    }
+
+    static Feedback visualFeedback(String text) {
+        String words = controlLabel(text);
+        boolean booked = Arrays.stream(text.split("\\n")).map(SeatLogic::controlLabel)
+                .anyMatch(line -> line.equals("预约成功") || line.equals("选座成功"));
+        boolean checkIn = words.contains("签到帮助")
+                && (words.contains("去扫码") || words.contains("二维码签到"));
+        Feedback result = feedback(text, booked || checkIn);
+        if (result == Feedback.WAIT && (words.contains("待签到") || words.contains("正在使用")
+                || words.contains("取消预定") || words.contains("去签到"))) return Feedback.PAUSE;
+        return result;
     }
 
     static boolean isVacant(IntBinaryOperator pixel, int left, int top, int right, int bottom) {

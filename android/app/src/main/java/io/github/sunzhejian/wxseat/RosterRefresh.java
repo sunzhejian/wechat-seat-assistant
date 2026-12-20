@@ -26,6 +26,32 @@ final class RosterRefresh {
     }
 
     private static final List<String> TABS = List.of("首页", "选座", "规则", "我的");
+    private static final List<String> CONTROLS = List.of("首页", "选座", "规则", "我的", "默认分组",
+            "返回", "刷新", "确认选座", "请选择座位");
+
+    // OCR 可能把按钮读成两个短词。只拼接同一行、间距接近一个字以内的已知控件。
+    static List<Label> joinControls(List<Label> labels) {
+        List<Label> joined = new ArrayList<>(labels);
+        for (Label left : labels) {
+            String prefix = SeatLogic.controlLabel(left.text());
+            if (prefix.isEmpty() || CONTROLS.stream().noneMatch(word -> word.startsWith(prefix)
+                    && word.length() > prefix.length())) continue;
+            SeatLogic.Box a = left.box();
+            int h = a.bottom() - a.top();
+            for (Label right : labels) {
+                SeatLogic.Box b = right.box();
+                int gap = b.left() - a.right();
+                if (left == right || gap < -h / 5 || gap > h
+                        || Math.abs(a.top() + a.bottom() - b.top() - b.bottom()) > h) continue;
+                String word = prefix + SeatLogic.controlLabel(right.text());
+                if (CONTROLS.contains(word)) {
+                    joined.add(new Label(word, new SeatLogic.Box(a.left(), Math.min(a.top(), b.top()),
+                            b.right(), Math.max(a.bottom(), b.bottom()))));
+                }
+            }
+        }
+        return joined;
+    }
 
     static SeatLogic.Box iconTarget(SeatLogic.Box label, SeatLogic.Box window) {
         int textHeight = Math.max(1, label.bottom() - label.top());
@@ -56,11 +82,11 @@ final class RosterRefresh {
             float xRatio = (float) (centerX - window.left()) / width;
             float yRatio = (float) (centerY - window.top()) / height;
             String text = SeatLogic.controlLabel(label.text());
-            int tabIndex = TABS.indexOf(text);
-            if (yRatio > .84f && yRatio < 1 && tabIndex >= 0
+            int tabIndex = matchTabIndex(text);
+            if (yRatio > .76f && yRatio < 1 && tabIndex >= 0
                     && Math.abs(xRatio - (tabIndex + .5f) / tabs.length) < .10f) {
                 if (tabs[tabIndex] == null || tabs[tabIndex].top() < box.top()) tabs[tabIndex] = box;
-            } else if (yRatio < .32f && text.contains("默认分组")) {
+            } else if (yRatio < .42f && text.contains("默认分组")) {
                 roomGroup = box;
             } else if (yRatio > .10f && yRatio < .83f
                     && (text.endsWith("大学") || text.contains("常用座位") || text.contains("还没有选座")
@@ -72,7 +98,13 @@ final class RosterRefresh {
                 if (homeFallback == null) homeFallback = box;
             }
         }
+        boolean hasStrongHome = homeContent != null;
         if (homeContent == null) homeContent = homeFallback;
+        // 微信底栏未选中项为极浅灰且贴近屏幕底边，OCR 偶尔漏读其中 1~2 项。
+        // 仅在有明确页面锚点（默认分组或明确首页文本）且至少读到 2 项对齐底栏标签时按四等分对称补齐。
+        if (roomGroup != null || hasStrongHome) {
+            fillMissingTabs(tabs, window, width, height);
+        }
         for (int i = 0; i < tabs.length; i++) {
             SeatLogic.Box tab = tabs[i];
             if (tab == null || tab.left() < window.left() || tab.right() > window.right()
@@ -87,6 +119,49 @@ final class RosterRefresh {
         }
         if (active == Tab.ROOMS && roomGroup != null) return new Screen(active, footer, roomGroup, window);
         return null;
+    }
+
+    private static int matchTabIndex(String text) {
+        return switch (text) {
+            case "首页", "首灭" -> 0;
+            case "选座", "选坐" -> 1;
+            case "规则", "现则", "规刚", "规侧", "规贝" -> 2;
+            case "我的", "我白" -> 3;
+            default -> -1;
+        };
+    }
+
+    private static void fillMissingTabs(SeatLogic.Box[] tabs, SeatLogic.Box window, int width, int height) {
+        int found = 0;
+        for (SeatLogic.Box tab : tabs) {
+            if (tab != null) found++;
+        }
+        if (found < 2 || found == tabs.length) return;
+        int[] tops = new int[found], bottoms = new int[found], widths = new int[found];
+        int k = 0;
+        for (SeatLogic.Box tab : tabs) {
+            if (tab == null) continue;
+            tops[k] = tab.top();
+            bottoms[k] = tab.bottom();
+            widths[k] = tab.right() - tab.left();
+            k++;
+        }
+        java.util.Arrays.sort(tops);
+        java.util.Arrays.sort(bottoms);
+        java.util.Arrays.sort(widths);
+        int medTop = tops[found / 2], medBottom = bottoms[found / 2], medWidth = widths[found / 2];
+        if (medBottom - medTop <= 0 || medWidth <= 0) return;
+        for (int i = 0; i < found; i++) {
+            if (Math.abs(bottoms[i] - medBottom) > height * .025f) return;
+        }
+        for (int i = 0; i < tabs.length; i++) {
+            if (tabs[i] != null) continue;
+            int centerX = window.left() + Math.round(width * (i + .5f) / tabs.length);
+            int halfW = medWidth / 2;
+            int left = Math.max(window.left(), centerX - halfW);
+            int right = Math.min(window.right(), centerX + halfW);
+            tabs[i] = new SeatLogic.Box(left, Math.max(window.top(), medTop), right, Math.min(window.bottom(), medBottom));
+        }
     }
 
     private static Tab activeTab(List<SeatLogic.Box> tabs, SeatLogic.Box window, IntBinaryOperator pixel) {
@@ -210,40 +285,53 @@ final class RosterRefresh {
     }
 
     /**
-     * 在自习室列表页右侧余位列（75%~90% 宽）检测蓝色余位数字行，返回可直接点击进房的行区域。
-     * 已满/关闭均为灰色，不会触发误检。
+     * 在列表右侧查找蓝色余位数字，点击范围避开右侧菜单。
      */
     static List<SeatLogic.Box> findVacantRows(SeatLogic.Box window, int listTop, int listBottom,
                                               IntBinaryOperator pixel) {
         int width = window.right() - window.left();
         int height = window.bottom() - window.top();
         if (width <= 0 || height <= 0 || listBottom <= listTop) return List.of();
-        int scanLeft = window.left() + Math.round(width * .75f);
-        int scanRight = window.left() + Math.round(width * .90f);
+        listTop = Math.max(window.top(), listTop);
+        listBottom = Math.min(window.bottom(), listBottom);
+        int scanLeft = window.left() + Math.round(width * .72f);
+        int scanRight = window.left() + Math.round(width * .92f);
         int tapLeft = window.left() + Math.round(width * .14f);
         int tapRight = window.left() + Math.round(width * .72f);
         int stepX = Math.max(1, (scanRight - scanLeft) / 48);
-        int minBandHeight = Math.max(4, Math.round(height * .006f));
-        int mergeGap = Math.max(3, Math.round(height * .008f));
+        int scale = Math.min(width, height);
+        int minBandHeight = Math.max(4, Math.round(scale * .012f));
+        int mergeGap = Math.max(2, Math.round(scale * .012f));
         List<int[]> rawBands = new ArrayList<>();
-        int start = -1, lastHit = -1;
-        for (int y = listTop; y < listBottom; y++) {
+        int start = -1, lastHit = -1, left = scanRight, right = scanLeft;
+        for (int y = listTop; y <= listBottom; y++) {
             int blue = 0;
-            for (int x = scanLeft; x < scanRight; x += stepX) {
+            int first = scanRight, last = scanLeft;
+            for (int x = scanLeft; y < listBottom && x < scanRight; x += stepX) {
                 int c = pixel.applyAsInt(x, y);
                 int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
-                if (b >= 150 && b - r >= 60 && b - g >= 15) blue++;
+                if (b >= 150 && b - r >= 60 && b - g >= 15) {
+                    blue++;
+                    first = Math.min(first, x);
+                    last = x;
+                }
             }
-            if (blue >= 2) {
+            if (blue >= 1) {
                 if (start == -1) start = y;
+                left = Math.min(first, left);
+                right = Math.max(last, right);
                 lastHit = y;
-            } else if (start != -1 && y - lastHit > mergeGap) {
-                if (lastHit - start + 1 >= minBandHeight) rawBands.add(new int[]{start, lastHit + 1});
+            } else if (start != -1 && (y == listBottom || y - lastHit > mergeGap)) {
+                int h = lastHit - start + 1, w = right - left + stepX;
+                // 排除整条横线、大块蓝色按钮、孤立竖线和被截断的数字。
+                if (start > listTop && lastHit < listBottom - 1 && h >= minBandHeight && h <= scale * .085f
+                        && w >= Math.max(2, h * .14f) && w <= Math.min(h * 3, width * .14f)) {
+                    rawBands.add(new int[]{start, lastHit + 1});
+                }
                 start = -1;
+                left = scanRight;
+                right = scanLeft;
             }
-        }
-        if (start != -1 && lastHit - start + 1 >= minBandHeight) {
-            rawBands.add(new int[]{start, lastHit + 1});
         }
         List<SeatLogic.Box> rows = new ArrayList<>(rawBands.size());
         for (int[] band : rawBands) {
