@@ -23,7 +23,7 @@ import java.util.function.Consumer;
 
 /** Reads WeChat list tabs and seat-map buttons locally when XWeb hides accessibility DOM controls. */
 final class VisualRosterReader implements AutoCloseable {
-    enum Mode { BROWSE, MAP, MANUAL_PREVIEW, RESULT }
+    enum Mode { BROWSE, ENTER, ENTER_NAMED, MAP, REQUIRE_NAME, MANUAL_PREVIEW, RESULT }
     record Result(
             RosterRefresh.Screen screen,
             VisualSeatMap.Controls mapControls,
@@ -33,14 +33,17 @@ final class VisualRosterReader implements AutoCloseable {
 
     private static final long FRESH_OCR_LIMIT_MS = 1200;
 
-    private final TextRecognizer recognizer = TextRecognition.getClient(
-            new ChineseTextRecognizerOptions.Builder().build());
+    private TextRecognizer recognizer;
     private final Map<RosterRefresh.Tab, RosterRefresh.Pattern> patterns = new EnumMap<>(RosterRefresh.Tab.class);
     private boolean missedFrame;
     private VisualSeatMap.Template mapTemplate;
+    private long frameId;
+    private Bitmap thumbnail;
+    private int[] samples;
 
     void read(Bitmap image, Rect window, boolean allowOcrResult, boolean detectVacancies,
               Mode mode, Executor main, Consumer<Result> complete) {
+        frameId++;
         // 回调可以在同一张截图上检查座位和控件，回调结束后统一释放。
         readFrame(image, window, allowOcrResult, detectVacancies, mode, main, result -> {
             try {
@@ -54,14 +57,24 @@ final class VisualRosterReader implements AutoCloseable {
     private void readFrame(Bitmap image, Rect window, boolean allowOcrResult, boolean detectVacancies,
                            Mode mode, Executor main, Consumer<Result> complete) {
         long capturedAt = SystemClock.uptimeMillis();
+        long request = frameId;
         Rect region = new Rect(window);
         if (window.isEmpty() || !new Rect(0, 0, image.getWidth(), image.getHeight()).contains(window)) {
             complete.accept(null);
             return;
         }
         SeatLogic.Box bounds = new SeatLogic.Box(region.left, region.top, region.right, region.bottom);
+        boolean scanning = mode == Mode.MAP || mode == Mode.REQUIRE_NAME || mode == Mode.MANUAL_PREVIEW;
+        if (scanning && mapTemplate != null && mapTemplate.controls.roomName().isEmpty()
+                && !mapTemplate.sameTitle(bounds, image::getPixel)) {
+            // A changed title invalidates an unnamed map even when all buttons stayed in place.
+            complete.accept(null);
+            return;
+        }
         if (mode != Mode.RESULT && mapTemplate != null
+                && !((mode == Mode.REQUIRE_NAME || mode == Mode.ENTER_NAMED) && mapTemplate.controls.roomName().isEmpty())
                 && mapTemplate.matches(bounds, image::getPixel, mode == Mode.MANUAL_PREVIEW)) {
+            missedFrame = false;
             complete.accept(new Result(null, mapTemplate.controls, List.of(), SeatLogic.Feedback.WAIT, false));
             return;
         }
@@ -70,19 +83,44 @@ final class VisualRosterReader implements AutoCloseable {
                 RosterRefresh.Screen match = pattern.match(bounds, image::getPixel);
                 if (match != null && !(detectVacancies && match.active() == RosterRefresh.Tab.ROOMS
                         && match.heading() == null)) {
+                    mapTemplate = null;
                     missedFrame = false;
                     List<SeatLogic.Box> vacancies = detectVacancies && match.active() == RosterRefresh.Tab.ROOMS
-                            ? scanVacantRows(match, bounds, image) : List.of();
+                            ? scanVacantRows(match, region, image) : List.of();
                     complete.accept(new Result(match, null, vacancies, SeatLogic.Feedback.WAIT, false));
                     return;
                 }
             }
-            // A transition animation can hide both tabs for a frame. Check again before running OCR.
-            if (!patterns.isEmpty() && !missedFrame && !allowOcrResult) {
-                missedFrame = true;
-                complete.accept(null);
-                return;
+        }
+        if (mode == Mode.BROWSE || mode == Mode.ENTER) {
+            VisualPage page = layout(image, region, bounds);
+            if (page != null) {
+                RosterRefresh.Screen roster = mode == Mode.BROWSE ? page.roster() : null;
+                if (roster != null) {
+                    mapTemplate = null;
+                    patterns.put(roster.active(), new RosterRefresh.Pattern(roster, bounds, image::getPixel));
+                    missedFrame = false;
+                    List<SeatLogic.Box> rows = detectVacancies ? page.vacantRows(roster) : List.of();
+                    complete.accept(new Result(roster, null, rows, SeatLogic.Feedback.WAIT, false));
+                    return;
+                }
+                VisualSeatMap.Controls controls = page.map();
+                if (controls != null) {
+                    mapTemplate = new VisualSeatMap.Template(controls, image::getPixel);
+                    if (!mapTemplate.obstructed(image::getPixel)) {
+                        missedFrame = false;
+                        complete.accept(new Result(null, controls, List.of(), SeatLogic.Feedback.WAIT, false));
+                        return;
+                    }
+                }
             }
+        }
+        // First frame of an opening WebView can contain the outgoing page or an animation.
+        // Give the next screenshot a chance before starting the much slower text recognizer.
+        if ((mode == Mode.BROWSE || mode == Mode.ENTER) && !missedFrame) {
+            missedFrame = true;
+            complete.accept(null);
+            return;
         }
         // 初次切换 WebView 时可能只有一整片白色背景，跳过这帧，避免冷启动 OCR 阻塞下一帧。
         if (mode == Mode.BROWSE && !hasBodyContent(region, image)) {
@@ -90,7 +128,7 @@ final class VisualRosterReader implements AutoCloseable {
             return;
         }
         // 进页优先识别上下控件。地图变化及结果核对时保留中间的提示文字。
-        boolean whole = mode == Mode.RESULT || (mode != Mode.BROWSE && mapTemplate != null
+        boolean whole = mode == Mode.RESULT || (mapTemplate != null
                 && mapTemplate.controls.window().equals(bounds) && mapTemplate.obstructed(image::getPixel));
         float scale = Math.min(1f, Math.min(960f / region.width(), 1920f / region.height()));
         int head = Math.round(Math.min(region.height() * .46f, Math.max(region.height() * .27f, region.width() * .49f)));
@@ -120,16 +158,23 @@ final class VisualRosterReader implements AutoCloseable {
             return;
         }
         try {
+            if (recognizer == null) recognizer = TextRecognition.getClient(
+                    new ChineseTextRecognizerOptions.Builder().build());
             recognizer.process(InputImage.fromBitmap(input, 0)).addOnCompleteListener(main, task -> {
+                if (request != frameId) {
+                    input.recycle();
+                    complete.accept(null);
+                    return;
+                }
                 Result result;
                 try {
                     result = task.isSuccessful()
                             ? identify(task.getResult(), region, image, input.getWidth(), contentH, head, gap, detectVacancies) : null;
-                    mapTemplate = result != null && result.mapControls() != null
-                            && result.feedback() == SeatLogic.Feedback.WAIT
-                            ? new VisualSeatMap.Template(result.mapControls(), image::getPixel) : null;
-                    if (mapTemplate != null && !whole && mapTemplate.obstructed(image::getPixel)) {
-                        result = null;
+                    if (result != null && result.mapControls() != null && result.feedback() == SeatLogic.Feedback.WAIT) {
+                        mapTemplate = new VisualSeatMap.Template(result.mapControls(), image::getPixel);
+                        if (!whole && mapTemplate.obstructed(image::getPixel)) result = null;
+                    } else if (!scanning) {
+                        mapTemplate = null;
                     }
                     if (result != null && result.screen() != null) {
                         RosterRefresh.Screen screen = result.screen();
@@ -153,6 +198,21 @@ final class VisualRosterReader implements AutoCloseable {
         }
     }
 
+    private VisualPage layout(Bitmap image, Rect region, SeatLogic.Box bounds) {
+        int width = VisualPage.WIDTH;
+        int height = Math.round(region.height() * (float) width / region.width());
+        if (height < 390 || height > 1080) return null;
+        if (thumbnail == null || thumbnail.getHeight() != height) {
+            if (thumbnail != null) thumbnail.recycle();
+            thumbnail = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            samples = new int[width * height];
+        }
+        new Canvas(thumbnail).drawBitmap(image, region, new Rect(0, 0, width, height),
+                new Paint(Paint.FILTER_BITMAP_FLAG));
+        thumbnail.getPixels(samples, 0, width, 0, 0, width, height);
+        return new VisualPage(samples, height, bounds);
+    }
+
     private static boolean hasBodyContent(Rect region, Bitmap image) {
         int min = 255, max = 0;
         for (int row = 4; row <= 17; row++) {
@@ -168,7 +228,7 @@ final class VisualRosterReader implements AutoCloseable {
         return false;
     }
 
-    private static Result identify(Text text, Rect window, Bitmap image, int inputWidth, int contentHeight,
+    private Result identify(Text text, Rect window, Bitmap image, int inputWidth, int contentHeight,
                                    int head, int gap, boolean detectVacancies) {
         SeatLogic.Feedback feedback = SeatLogic.visualFeedback(text.getText());
         if (feedback == SeatLogic.Feedback.PAUSE) {
@@ -199,7 +259,7 @@ final class VisualRosterReader implements AutoCloseable {
             SeatLogic.Box heading = screen.heading() == null ? null : offset(screen.heading(), window);
             RosterRefresh.Screen fullScreen = new RosterRefresh.Screen(screen.active(), List.copyOf(tabs), heading, fullWindow);
             List<SeatLogic.Box> vacancies = detectVacancies && fullScreen.active() == RosterRefresh.Tab.ROOMS
-                    ? scanVacantRows(fullScreen, fullWindow, image) : List.of();
+                    ? scanVacantRows(fullScreen, window, image) : List.of();
             return new Result(fullScreen, null, vacancies, feedback, false);
         }
 
@@ -221,7 +281,11 @@ final class VisualRosterReader implements AutoCloseable {
         return null;
     }
 
-    private static List<SeatLogic.Box> scanVacantRows(RosterRefresh.Screen screen, SeatLogic.Box window, Bitmap image) {
+    private List<SeatLogic.Box> scanVacantRows(RosterRefresh.Screen screen, Rect region, Bitmap image) {
+        SeatLogic.Box window = screen.window();
+        VisualPage page = layout(image, region, window);
+        if (page != null) return page.vacantRows(screen);
+        // Very short or unusually tall windows use the original full-resolution scanner.
         int listTop = screen.heading() != null
                 ? screen.heading().bottom() + Math.round((window.bottom() - window.top()) * .015f)
                 : window.top() + Math.round((window.bottom() - window.top()) * .17f);
@@ -247,6 +311,7 @@ final class VisualRosterReader implements AutoCloseable {
     }
 
     @Override public void close() {
-        recognizer.close();
+        if (recognizer != null) recognizer.close();
+        if (thumbnail != null) thumbnail.recycle();
     }
 }

@@ -10,8 +10,8 @@ android {
         applicationId 'io.github.sunzhejian.wxseat'
         minSdk 30
         targetSdk 35
-        versionCode 12
-        versionName '0.7.4'
+        versionCode 14
+        versionName '0.7.6'
     }
 
     compileOptions {

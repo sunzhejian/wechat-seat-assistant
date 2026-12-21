@@ -45,6 +45,8 @@ final class VisualSeatMap {
         final Controls controls;
         private final List<SeatLogic.Box> boxes = new ArrayList<>();
         private final List<int[]> samples = new ArrayList<>();
+        private final SeatLogic.Box title;
+        private final int[] titleSample;
 
         Template(Controls controls, IntBinaryOperator pixel) {
             this.controls = controls;
@@ -54,18 +56,23 @@ final class VisualSeatMap {
             boxes.add(refresh);
             boxes.add(controls.confirm());
             if (controls.back() != null) boxes.add(controls.back());
-            boxes.add(new SeatLogic.Box(cx - radius, refresh.top(), cx + radius, refresh.bottom()));
+            title = new SeatLogic.Box(cx - radius, refresh.top(), cx + radius, refresh.bottom());
+            titleSample = sample(title, pixel);
             boxes.add(new SeatLogic.Box(cx - radius, refresh.bottom(), cx + radius, controls.mapArea().top()));
             for (var box : boxes) samples.add(sample(box, pixel));
         }
 
         boolean matches(SeatLogic.Box window, IntBinaryOperator pixel, boolean allowPromptChange) {
-            if (!controls.window().equals(window)) return false;
+            if (!sameTitle(window, pixel)) return false;
             int count = boxes.size() - (allowPromptChange ? 1 : 0);
             for (int i = 0; i < count; i++) {
-                if (!Arrays.equals(samples.get(i), sample(boxes.get(i), pixel))) return false;
+                if (!matchesSample(boxes.get(i), samples.get(i), pixel)) return false;
             }
             return !obstructed(pixel);
+        }
+
+        boolean sameTitle(SeatLogic.Box window, IntBinaryOperator pixel) {
+            return controls.window().equals(window) && matchesSample(title, titleSample, pixel);
         }
 
         boolean obstructed(IntBinaryOperator pixel) {
@@ -85,12 +92,23 @@ final class VisualSeatMap {
             return false;
         }
 
+        private static int sampleAt(SeatLogic.Box box, IntBinaryOperator pixel, int i) {
+            int x = box.left() + (i % 48) * (box.right() - box.left()) / 48;
+            int y = box.top() + (i / 48) * (box.bottom() - box.top()) / 16;
+            return pixel.applyAsInt(x, y);
+        }
+
+        private static boolean matchesSample(SeatLogic.Box box, int[] expected, IntBinaryOperator pixel) {
+            for (int i = 0; i < expected.length; i++) {
+                if (expected[i] != sampleAt(box, pixel, i)) return false;
+            }
+            return true;
+        }
+
         private static int[] sample(SeatLogic.Box box, IntBinaryOperator pixel) {
             int[] values = new int[48 * 16];
             for (int i = 0; i < values.length; i++) {
-                int x = box.left() + (i % 48) * (box.right() - box.left()) / 48;
-                int y = box.top() + (i / 48) * (box.bottom() - box.top()) / 16;
-                values[i] = pixel.applyAsInt(x, y);
+                values[i] = sampleAt(box, pixel, i);
             }
             return values;
         }
@@ -117,7 +135,7 @@ final class VisualSeatMap {
                 // 箭头图标在低清截图上常被 OCR 当成假名或拉丁字母。
                 if (xr < .30f && text.matches("[くvV]?返回")) {
                     back = box;
-                } else if (xr > .70f && text.matches("刷新[いIlJj1Tt]{0,2}")) {
+                } else if (xr > .70f && text.matches("刷新[^\\u4e00-\\u9fff]{0,3}")) {
                     refresh = box;
                 } else if (roomName.isEmpty() && xr >= .23f && xr <= .77f) {
                     String candidate = RoomRoster.roomName(text);
